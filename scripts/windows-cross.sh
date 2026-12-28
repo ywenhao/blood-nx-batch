@@ -8,7 +8,7 @@ set -euo pipefail
 root="$PWD"
 build="$root/build"
 mkdir -p "$build"
-work="$(mktemp -d "$build/windows.XXXXXX")"
+work="$(mktemp -d "${TMPDIR:-/tmp}/nx-batch-windows.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 sdk="${LLVM_MINGW_ROOT:-}"
 if [[ -z "$sdk" ]]; then

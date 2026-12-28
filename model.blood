@@ -1,0 +1,162 @@
+namespace nxbatch
+
+pub const MAX_JOBS: u64 = 10
+pub const MAX_LEVEL: u64 = 19
+pub const DEFAULT_LEVEL: u64 = 18
+pub const FAT32_PART: u64 = 4294901760
+
+@derive(Copy, Eq)
+pub enum Op {
+    Compress, Restore, Convert, Split, Join, Pack, Unpack,
+    Firmware, Check, Digest, Patch, Nup, Nx, Expand
+}
+
+@derive(Eq)
+pub struct Tool {
+    key: str
+    title: str
+    op: Op
+    ext: str = ""
+    dest: str = ""
+}
+
+pub fn catalog() -> Vec<Tool> {
+    [
+        Tool { key: "xcz", title: "XCI  →  XCZ", op: .Compress, ext: "xci", dest: "xcz" },
+        Tool { key: "unxcz", title: "XCZ  →  XCI", op: .Restore, ext: "xcz", dest: "xci" },
+        Tool { key: "xci-nsp", title: "XCI  →  NSP", op: .Convert, ext: "xci", dest: "nsp" },
+        Tool { key: "split-xci", title: "拆分 XCI 分卷", op: .Split, ext: "xci" },
+        Tool { key: "join-xci", title: "合并 XCI 分卷", op: .Join, dest: "xci" },
+        Tool { key: "pack-xci", title: "合入更新与 DLC", op: .Pack, ext: "xci", dest: "xci" },
+        Tool { key: "firmware", title: "提取更新分区", op: .Firmware, ext: "xci" },
+
+        Tool { key: "nsz", title: "NSP  →  NSZ", op: .Compress, ext: "nsp", dest: "nsz" },
+        Tool { key: "unnsz", title: "NSZ  →  NSP", op: .Restore, ext: "nsz", dest: "nsp" },
+        Tool { key: "nsp-xci", title: "NSP  →  XCI", op: .Convert, ext: "nsp", dest: "xci" },
+        Tool { key: "split-nsp", title: "拆分 NSP 分卷", op: .Split, ext: "nsp" },
+        Tool { key: "join-nsp", title: "合并 NSP 分卷", op: .Join, dest: "nsp" },
+        Tool { key: "pack-nsp", title: "合入更新与 DLC", op: .Pack, ext: "nsp", dest: "nsp" },
+        Tool { key: "unpack", title: "拆解多标题包", op: .Unpack, ext: "nsp" },
+
+        Tool { key: "verify", title: "校验容器", op: .Check },
+        Tool { key: "sha256", title: "计算 SHA-256", op: .Digest },
+        Tool { key: "ips", title: "应用 IPS 补丁", op: .Patch },
+        Tool { key: "nup", title: "文件夹  →  NUP", op: .Nup, dest: "nup" },
+        Tool { key: "nx", title: "文件夹  →  NX", op: .Nx, dest: "nx" },
+        Tool { key: "unnup", title: "解包 NUP", op: .Expand, ext: "nup" },
+        Tool { key: "unnx", title: "解包 NX", op: .Expand, ext: "nx" },
+    ]
+}
+
+pub fn accepts_dir(op: Op) -> bool {
+    op is .Nup || op is .Nx
+}
+
+pub fn hint(t: Tool) -> str {
+    match t.op {
+        .Split => "拆成适合 FAT32 的编号分卷，原文件保持不变"
+        .Join => "选择首卷 00、.xc0、.ns0、.00 或分卷文件夹"
+        .Pack => "同一批选择的本体、更新和 DLC 将合成一个文件"
+        .Unpack => "将一个多标题包按标题拆成独立文件"
+        .Firmware => "从 XCI 复制更新分区内的原始文件"
+        .Digest => "计算文件指纹，生成同名 .sha256 校验文件"
+        .Patch => "先选择 IPS 补丁，再选择要处理的原文件"
+        .Nup | .Nx => "选择含有 exefs、romfs 或 base 的文件夹"
+        .Check => "检查 NSP、NSZ、XCI、XCZ、NUP 或 NX 容器"
+        .Expand => "解包到独立目录并验证内容"
+        .Compress => "等级越低压缩越快，等级越高通常越省空间"
+        .Restore => "批量解压并验证输出，保留原有压缩包"
+        .Convert => "批量转换容器，保留原文件"
+    }
+}
+
+@derive(std.Json)
+pub struct Prefs {
+    parallel: u64 = 3
+    level: u64 = DEFAULT_LEVEL
+    out: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum Phase { Waiting, Running, Stopping, Done, Error, Cancelled }
+
+pub fn active(p: Phase) -> bool {
+    p is .Running || p is .Stopping
+}
+
+pub struct Job {
+    id: u64
+    tool: Tool
+    inputs: Vec<str>
+    patch: str = ""
+    out: str = ""
+    level: u64 = DEFAULT_LEVEL
+    threads: u64 = 1
+    engine: str = "nxpress"
+    part_size: u64 = FAT32_PART
+}
+
+pub struct Row {
+    job: Job
+    phase: Phase = .Waiting
+    stage: str = ""
+    percent: u64 = 0
+    bytes: u64 = 0
+    started: u64 = 0
+    elapsed: u64 = 0
+    result: str = ""
+}
+
+pub struct State {
+    prefs: Prefs = Prefs {}
+    tools: Vec<Tool> = []
+    selected: u64 = 0
+    rows: Vec<Row> = []
+    next_id: u64 = 1
+    running: bool = false
+    ticking: bool = false
+    scanning: u64 = 0
+    engine: str = "nxpress"
+    config: str = ""
+    notice: str = ""
+    page: u64 = 0
+    focus: u64 = 0
+    level_help: bool = false
+    cpu: u64 = 1
+}
+
+pub fn base(path: str) -> str {
+    std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
+}
+
+pub fn parent(path: str) -> str {
+    std.path.parent_in(std.path.host_flavor(), path) ?? "."
+}
+
+pub fn suffix(path: str) -> str {
+    std.text.ascii_lower_str(std.path.extension_in(std.path.host_flavor(), path) ?? "")
+}
+
+pub fn stem(path: str) -> str {
+    let name = base(path)
+    let n = suffix(path).len()
+    if n == 0 || name.len() <= n + 1 { return name }
+    name[0..name.len() - n - 1].clone()
+}
+
+pub fn output_dir(j: Job) -> str {
+    if !j.out.is_empty() { return j.out.clone() }
+    let input = j.inputs[0]
+    if j.tool.op == .Join && (base(input) == "00" || base(input) == "0") {
+        return join(parent(parent(input)), "NX Batch")
+    }
+    join(parent(input), "NX Batch")
+}
+
+pub fn threads_for(cpu: u64, parallel: u64) -> u64 {
+    std.num.clamp(cpu / std.num.max(1u64, parallel), 1u64, 32u64)
+}
+
+pub fn join(dir: str, name: str) -> str {
+    std.path.join_in(std.path.host_flavor(), dir, name)
+}

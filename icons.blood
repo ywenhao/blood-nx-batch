@@ -1,0 +1,134 @@
+namespace nxbatch
+
+@derive(Copy)
+pub enum Glyph {
+    Layers, Card, Box, Tools, Check, Folder, Add, Tray, Play, Pause, Close,
+    Compress, Restore, Convert, Split, Join, File, Shield, Hash, Edit, Next
+}
+
+fn point(x: f32, y: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt { x, y }
+}
+
+// All icons use a 24-point coordinate system.
+fn path(mut c: ui.canvas.Ctx, ink: ui.Color, coordinates: Vec<f32>) {
+    let k = c.bounds.w / 24.0
+    let st = ui.canvas.StrokeStyle { ink, width: std.num.max(1.35f32, 1.7 * k) }
+    let i = 2u64
+    while i + 1 < coordinates.len() {
+        let a = point(coordinates[i - 2] * k, coordinates[i - 1] * k)
+        let b = point(coordinates[i] * k, coordinates[i + 1] * k)
+        c.line(a, b, st)
+        i += 2
+    }
+}
+
+fn paint(mut c: ui.canvas.Ctx, icon: Glyph, ink: ui.Color) {
+    match icon {
+        .Layers => {
+            path(mut c, ink, [2.0, 7.0, 12.0, 2.0, 22.0, 7.0, 12.0, 12.0, 2.0, 7.0])
+            path(mut c, ink, [2.0, 12.0, 12.0, 17.0, 22.0, 12.0])
+            path(mut c, ink, [2.0, 17.0, 12.0, 22.0, 22.0, 17.0])
+        }
+        .Card => {
+            path(mut c, ink, [5.0, 3.0, 16.0, 3.0, 20.0, 7.0, 20.0, 21.0, 5.0, 21.0, 5.0, 3.0])
+            path(mut c, ink, [8.0, 12.0, 17.0, 12.0])
+            for i in 0..3 {
+                let x = 9.0f32 + i.to_f32() * 3.0
+                path(mut c, ink, [x, 15.0, x, 18.0])
+            }
+        }
+        .Box => {
+            path(mut c, ink, [3.0, 7.0, 12.0, 2.0, 21.0, 7.0, 21.0, 17.0, 12.0, 22.0, 3.0, 17.0, 3.0, 7.0, 12.0, 12.0, 21.0, 7.0])
+            path(mut c, ink, [12.0, 12.0, 12.0, 22.0])
+            path(mut c, ink, [8.0, 4.5, 17.0, 9.5])
+        }
+        .Tools => {
+            path(mut c, ink, [3.0, 3.0, 10.0, 3.0, 10.0, 10.0, 3.0, 10.0, 3.0, 3.0])
+            path(mut c, ink, [3.0, 14.0, 10.0, 14.0, 10.0, 21.0, 3.0, 21.0, 3.0, 14.0])
+            path(mut c, ink, [14.0, 14.0, 21.0, 14.0, 21.0, 21.0, 14.0, 21.0, 14.0, 14.0])
+            path(mut c, ink, [14.0, 6.5, 21.0, 6.5])
+            path(mut c, ink, [17.5, 3.0, 17.5, 10.0])
+        }
+        .Check => path(mut c, ink, [4.0, 12.0, 10.0, 18.0, 21.0, 6.0])
+        .Next => path(mut c, ink, [9.0, 5.0, 16.0, 12.0, 9.0, 19.0])
+        .Folder => path(mut c, ink, [2.0, 5.0, 9.0, 5.0, 12.0, 8.0, 22.0, 8.0, 22.0, 20.0, 2.0, 20.0, 2.0, 5.0])
+        .Add => {
+            path(mut c, ink, [12.0, 3.0, 12.0, 21.0])
+            path(mut c, ink, [3.0, 12.0, 21.0, 12.0])
+        }
+        .Tray => {
+            path(mut c, ink, [7.0, 6.0, 5.0, 6.0, 2.0, 14.0, 2.0, 20.0, 22.0, 20.0, 22.0, 14.0, 19.0, 6.0, 17.0, 6.0])
+            path(mut c, ink, [2.0, 14.0, 8.0, 14.0, 10.0, 16.0, 14.0, 16.0, 16.0, 14.0, 22.0, 14.0])
+            path(mut c, ink, [12.0, 1.0, 12.0, 11.0])
+            path(mut c, ink, [8.0, 7.0, 12.0, 11.0, 16.0, 7.0])
+        }
+        .Play => {
+            let k = c.bounds.w / 24.0
+            c.tri_solid(point(5.0*k, 3.0*k), point(21.0*k, 12.0*k), point(5.0*k, 21.0*k), ink, 0)
+        }
+        .Pause => {
+            path(mut c, ink, [8.0, 4.0, 8.0, 20.0])
+            path(mut c, ink, [16.0, 4.0, 16.0, 20.0])
+        }
+        .Close => {
+            path(mut c, ink, [5.0, 5.0, 19.0, 19.0])
+            path(mut c, ink, [19.0, 5.0, 5.0, 19.0])
+        }
+        .Compress => {
+            path(mut c, ink, [5.0, 3.0, 12.0, 10.0, 19.0, 3.0])
+            path(mut c, ink, [5.0, 21.0, 12.0, 14.0, 19.0, 21.0])
+        }
+        .Restore => {
+            path(mut c, ink, [5.0, 10.0, 12.0, 3.0, 19.0, 10.0])
+            path(mut c, ink, [5.0, 14.0, 12.0, 21.0, 19.0, 14.0])
+        }
+        .Convert => {
+            path(mut c, ink, [2.0, 8.0, 21.0, 8.0, 16.0, 3.0])
+            path(mut c, ink, [22.0, 16.0, 3.0, 16.0, 8.0, 21.0])
+        }
+        .Split => {
+            path(mut c, ink, [3.0, 12.0, 8.0, 12.0, 15.0, 5.0, 21.0, 5.0])
+            path(mut c, ink, [8.0, 12.0, 15.0, 19.0, 21.0, 19.0])
+        }
+        .Join => {
+            path(mut c, ink, [3.0, 5.0, 8.0, 5.0, 15.0, 12.0, 22.0, 12.0])
+            path(mut c, ink, [3.0, 19.0, 8.0, 19.0, 15.0, 12.0])
+        }
+        .File => {
+            path(mut c, ink, [5.0, 2.0, 14.0, 2.0, 20.0, 8.0, 20.0, 22.0, 5.0, 22.0, 5.0, 2.0])
+            path(mut c, ink, [14.0, 2.0, 14.0, 8.0, 20.0, 8.0])
+            path(mut c, ink, [8.0, 15.0, 17.0, 15.0])
+        }
+        .Shield => {
+            path(mut c, ink, [12.0, 2.0, 21.0, 6.0, 20.0, 15.0, 17.0, 19.0, 12.0, 22.0, 7.0, 19.0, 4.0, 15.0, 3.0, 6.0, 12.0, 2.0])
+            path(mut c, ink, [8.0, 11.0, 11.0, 14.0, 16.0, 9.0])
+        }
+        .Hash => {
+            path(mut c, ink, [9.0, 2.0, 6.0, 22.0])
+            path(mut c, ink, [18.0, 2.0, 15.0, 22.0])
+            path(mut c, ink, [3.0, 8.0, 22.0, 8.0])
+            path(mut c, ink, [2.0, 16.0, 21.0, 16.0])
+        }
+        .Edit => path(mut c, ink, [4.0, 15.0, 17.0, 2.0, 22.0, 7.0, 9.0, 20.0, 3.0, 21.0, 4.0, 15.0, 9.0, 20.0])
+    }
+}
+
+pub fn icon(mut v: ui.View<Msg>, key: str, glyph: Glyph, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c => paint(mut c, glyph, ink) }
+}
+
+pub fn glyph(op: Op) -> Glyph {
+    match op {
+        .Compress => .Compress
+        .Restore | .Expand => .Restore
+        .Convert => .Convert
+        .Split | .Unpack => .Split
+        .Join => .Join
+        .Pack | .Nup | .Nx => .Box
+        .Firmware => .Tray
+        .Patch => .Edit
+        .Check => .Shield
+        .Digest => .Hash
+    }
+}

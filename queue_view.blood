@@ -1,0 +1,162 @@
+namespace nxbatch
+
+fn status(row: Row) -> str {
+    match row.phase {
+        .Waiting => "等待中"
+        .Running => "${row.percent}%"
+        .Stopping => "取消中"
+        .Cancelled => "已取消"
+        .Error => "失败"
+        .Done => "已完成"
+    }
+}
+
+fn rate(row: Row) -> str {
+    if row.elapsed < 1000000 || row.bytes == 0 { return row.stage.clone() }
+    let speed = row.bytes.to_f64() * 1000000000.0 / row.elapsed.to_f64() / 1048576.0
+    "${speed.to_u64()} MiB/s"
+}
+
+fn queue_row(row: Row, mut v: ui.View<Msg>, expanded: bool) {
+    let id = row.job.id
+    let ink = if row.phase == .Error { RED }
+        else if active(row.phase) || row.phase == .Done { MINT } else { MUTED }
+    let width = v.width()
+    let track = if width < 920.0 { 88.0f32 } else { 130.0f32 }
+    let file_w = width - track - 525.0
+    v.col_ix(id, ui.Box { gap: 2.0 }) { mut v =>
+        v.row("entry", ui.Box { h: fixed(41.0), gap: 12.0, align: .Center }) { mut v =>
+            let bg = click_style(mut v, PANEL, HOVER, PANEL, 5.0)
+            v.row("file", ui.Box { w: .Fill, h: fixed(34.0), style: bg, gap: 9.0, align: .Center }) { mut v =>
+                v.on_click(.Show { id })
+                icon(mut v, "file", .File, 16.0, color(MUTED))
+                let name = shorten(mut v, base(row.job.inputs[0]), 13.0, file_w)
+                label(mut v, "name", name, 13.0, TEXT, false)
+            }
+            let subtle = type_style(mut v, 12.0, MUTED, false)
+            v.text_box("task", row.job.tool.title, fixed(130.0), .Hug, subtle)
+            let speed = if active(row.phase) || row.phase == .Done { rate(row) } else { "" }
+            let summary = shorten(mut v, speed, 12.0, 86.0)
+            v.text_box("rate", summary, fixed(86.0), .Hug, subtle)
+            let bg = surface(mut v, LINE, 3.0, LINE)
+            v.row("track", ui.Box { w: fixed(track), h: fixed(5.0), style: bg }) { mut v =>
+                if row.percent > 0 {
+                    bar(mut v, "progress", fixed(track * row.percent.to_f32() / 100.0), 5.0, ink, 3.0)
+                }
+            }
+            v.row("status", ui.Box { w: fixed(68.0), justify: .Center }) { mut v =>
+                text_action(mut v, "value", status(row), ink, .Show { id })
+            }
+            v.row("actions", ui.Box { w: fixed(53.0), justify: .End }) { mut v =>
+                if row.phase == .Done {
+                    text_action(mut v, "open", "定位", BODY, .Reveal { id })
+                } else if row.phase == .Error || row.phase == .Cancelled {
+                    text_action(mut v, "retry", "重试", BLUE, .Retry { id })
+                } else {
+                    text_action(mut v, "cancel", "取消", MUTED, .Cancel { id })
+                }
+            }
+        }
+        if expanded || row.phase == .Error {
+            let message = if row.result.is_empty() { std.text.join(row.job.inputs, "  ·  ") }
+                else { row.result.clone() }
+            let detail = if expanded { message } else { shorten(mut v, message, 12.0, width - 120.0) }
+            let st = type_style(mut v, 12.0, ink, false)
+            v.text_box("detail", detail, .Fill, .Hug, st)
+            v.on_click(.Show { id })
+            v.rect("pad", ui.Box { h: fixed(6.0) })
+        }
+        bar(mut v, "border", .Fill, 1.0, LINE, 0.0)
+    }
+}
+
+fn queue_header(s: State, mut v: ui.View<Msg>) {
+    let n = s.rows.len()
+    let done = count_phase(s, .Done)
+    let busy = count_active(s)
+    let errors = count_phase(s, .Error)
+    v.row("heading", ui.Box { h: fixed(47.0), gap: 10.0, align: .Center }) { mut v =>
+        label(mut v, "title", "任务队列", 15.0, TEXT, true)
+        let count = surface(mut v, HOVER, 6.0, HOVER)
+        v.row("count", ui.Box { w: .Hug, style: count }.with_pad_xy(8.0, 2.0)) { mut v =>
+            label(mut v, "n", "$n", 12.0, BODY, true)
+        }
+        if n > 0 {
+            label(mut v, "stats", "完成 $done   运行 $busy   失败 $errors", 12.0, MUTED, false)
+        }
+        spacer(mut v)
+        if n > PAGE_SIZE {
+            text_action(mut v, "prev", "上一页", BODY, .Page { next: false })
+            label(mut v, "page", "${s.page + 1}/${(n - 1) / PAGE_SIZE + 1}", 12.0, MUTED, false)
+            text_action(mut v, "next", "下一页", BODY, .Page { next: true })
+        }
+        if busy > 0 || count_phase(s, .Waiting) > 0 {
+            text_action(mut v, "stop", "取消全部", RED, .Cancel { id: 0 })
+        }
+        if errors > 0 || count_phase(s, .Cancelled) > 0 {
+            text_action(mut v, "again", "重试", BLUE, .Retry { id: 0 })
+        }
+        if n > 0 { text_action(mut v, "clear", "清理已结束", MUTED, .Clear) }
+        else { label(mut v, "ready", "尚未添加文件", 12.0, MUTED, false) }
+    }
+}
+
+pub fn queue_view(s: State, mut v: ui.View<Msg>) {
+    let box = surface(mut v, PANEL, 13.0, LINE)
+    v.col("queue", ui.Box { h: .Fill, style: box }.with_pad_xy(18.0, 2.0)) { mut v =>
+        queue_header(s, mut v)
+        bar(mut v, "line", .Fill, 1.0, LINE, 0.0)
+        if s.rows.is_empty() {
+            v.col("empty", ui.Box { h: .Fill, gap: 8.0, justify: .Center, align: .Center }) { mut v =>
+                icon(mut v, "tray", .Tray, 35.0, color(0x68798d))
+                let title = if s.scanning > 0 { "正在扫描文件…" } else { "添加文件或文件夹，开始批量处理" }
+                label(mut v, "hint", title, 14.0, BODY, false)
+                let tip = if s.notice.is_empty() { "可多次选择不同工具，将任务加入同一队列" }
+                    else { s.notice.clone() }
+                label(mut v, "sub", tip, 12.0, MUTED, false)
+            }
+        } else {
+            v.scroll("tasks-${s.page}", ui.Box { h: .Fill }) { mut v =>
+                let start = s.page * PAGE_SIZE
+                for i in start..std.num.min(s.rows.len(), start + PAGE_SIZE) {
+                    queue_row(s.rows[i], mut v, s.focus == s.rows[i].job.id)
+                }
+            }
+            if !s.notice.is_empty() || s.scanning > 0 {
+                let message = if s.scanning > 0 { "正在扫描文件…" } else { s.notice.clone() }
+                let width = v.width() - 100.0
+                let text = shorten(mut v, message, 12.0, width)
+                v.row("note", ui.Box { h: fixed(28.0), align: .Center }) { mut v =>
+                    label(mut v, "text", text, 12.0, MUTED, false)
+                }
+            }
+        }
+    }
+}
+
+pub fn footer(s: State, mut v: ui.View<Msg>) {
+    let width = v.width()
+    let dir = if s.prefs.out.is_empty() { "源文件旁的 NX Batch 文件夹" } else { s.prefs.out.clone() }
+    let path = shorten(mut v, dir, 13.0, width - 470.0)
+    v.row("footer", ui.Box { h: fixed(44.0), gap: 12.0, align: .Center }) { mut v =>
+        label(mut v, "title", "输出目录", 13.0, BODY, false)
+        let field = click_style(mut v, PANEL, HOVER, LINE, 8.0)
+        v.row("path", ui.Box {
+            h: fixed(39.0), gap: 10.0, style: field, align: .Center
+        }.with_pad_xy(13.0, 0.0)) { mut v =>
+            v.on_click(.Output)
+            icon(mut v, "folder", .Folder, 17.0, color(MUTED))
+            label(mut v, "value", path, 13.0, BODY, false)
+            spacer(mut v)
+            label(mut v, "browse", "更改", 13.0, MINT, false)
+        }
+        if !s.prefs.out.is_empty() {
+            text_action(mut v, "reset", "恢复默认", MUTED, .DefaultOutput)
+        }
+        if s.running {
+            button(mut v, "pause", "暂停队列", .Pause, true, .Pause)
+        } else {
+            button(mut v, "start", "开始处理", .Play, true, .Start)
+        }
+    }
+}

@@ -1,0 +1,34 @@
+namespace nxbatch
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Live, Commit } {
+        let args = std.os.args()
+        let state = initial(std.tasks.Tasks.width())
+        if args.len() == 2 && args[0] == "--screenshot" {
+            return screenshot(state, args[1])
+        }
+        let bus = Bus.open()
+        defer Bus.release(move bus)
+        scope {
+            let pool = fork {
+                let _ = std.tasks.for_n_bounded(MAX_JOBS, MAX_JOBS) { _i =>
+                    worker(bus)
+                }
+            }
+            let status = if args.is_empty() { window(mut state, bus) } else { cli(mut state, bus, args) }
+            bus.requests.close()
+            std.tasks.Task.join_ok(move pool)
+            status
+        }
+    }
+}
+
+fn worker(bus: Bus) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Commit } {
+    while !bus.requests.is_closed() {
+        let req = bus.requests.recv() ?? return
+        match move req {
+            .Scan { batch } => send_event(bus, collect(batch, bus))
+            .Run { job } => send_event(bus, process(job, bus))
+        }
+    }
+}

@@ -1,0 +1,44 @@
+namespace nxbatch
+
+pub fn config_path() -> str needs { std.sys.Env } {
+    let .Some(root) = std.sys.config_dir() else { return "" }
+    join(join(root, "nx-batch"), "settings.json")
+}
+
+pub fn load_prefs(path: str) -> Prefs needs { std.sys.Fs } {
+    if path.is_empty() { return Prefs {} }
+    let text = std.sys.Fs.read_text(path) ?? return Prefs {}
+    let prefs = std.json.decode<Prefs>(text) ?? return Prefs {}
+    prefs.parallel = std.num.clamp(prefs.parallel, 1u64, MAX_JOBS)
+    prefs.level = std.num.clamp(prefs.level, 1u64, MAX_LEVEL)
+    prefs
+}
+
+pub fn save_prefs(s: State) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.config.is_empty() { fail std.sys.io(.NotFound, "配置目录") }
+    std.sys.Fs.make_dir_all(parent(s.config))?
+    std.sys.Fs.write_atomic(s.config, std.json.encode(s.prefs))?
+}
+
+pub fn engine_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("NX_BATCH_ENGINE") is .Some(path) { return path }
+    let bin = if std.os.target() is .Windows { "nxpress.exe" } else { "nxpress" }
+    if std.os.argv0_bytes() is .Some(argv) {
+        let name = argv.to_str() ?? ""
+        if !name.is_empty() && (name.contains("/") || name.contains("\\")) {
+            let path = std.sys.Fs.resolve(name) ?? name.clone()
+            let candidate = join(parent(path), bin)
+            if std.sys.Fs.exists(candidate) ?? false { return candidate }
+        }
+    }
+    bin
+}
+
+pub fn initial(cpu: u64) -> State needs { std.sys.Env, std.sys.Fs } {
+    let path = config_path()
+    let prefs = load_prefs(path)
+    State {
+        tools: catalog(), cpu, prefs: move prefs,
+        config: move path, engine: engine_path()
+    }
+}

@@ -1,0 +1,164 @@
+namespace nxbatch
+
+fn invalid() -> Problem {
+    Problem { text: "文件结构无效或数据不完整" }
+}
+
+fn write_at(fd: std.os.Fd, offset: u64, data: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let n = 0u64
+    while n < data.len() {
+        let written = std.sys.Fs.write_at(fd, offset + n, data[n..data.len()])?
+        if written == 0 { fail invalid() }
+        n += written
+    }
+}
+
+// Standard IPS records (including RLE and optional final length). Only the
+// staged copy is written. No title, signature or executable fields are inferred.
+fn apply_ips(dst: std.os.Fd, data: [u8], bus: Bus, id: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem, Halt } {
+    if !std.bytes.starts_with(data, "PATCH") { fail invalid() }
+    let at = 5u64
+    while data.len() - at >= 3 {
+        guard(bus, id)?
+        let offset = std.bytes.load_u24_be(data, at).to_u64()
+        at += 3
+        if offset == 0x454f46 {
+            if data.len() - at == 3 {
+                std.sys.Fs.truncate(dst, std.bytes.load_u24_be(data, at).to_u64())?
+            } else if at != data.len() { fail invalid() }
+            return
+        }
+        if data.len() - at < 2 { fail invalid() }
+        let length = std.bytes.load_u16_be(data, at).to_u64()
+        at += 2
+        if length == 0 {
+            if data.len() - at < 3 { fail invalid() }
+            let repeat = std.bytes.load_u16_be(data, at).to_u64()
+            if repeat == 0 { fail invalid() }
+            let run = Vec.filled<u8>(repeat, data[at + 2])
+            write_at(dst, offset, run.view_of())?
+            at += 3
+        } else {
+            if length > data.len() - at { fail invalid() }
+            write_at(dst, offset, data[at..at + length])?
+            at += length
+        }
+    }
+    fail invalid()
+}
+
+pub fn patch_file(j: Job, dir: str, bus: Bus)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    let patch = std.sys.Fs.open(j.patch, .Read)?
+    defer std.sys.Fs.close_quiet(move patch)
+    let size = std.sys.Fs.stat_fd(patch)?.len
+    if size > 67108864 { fail Problem { text: "IPS 补丁超过 64 MiB" } }
+    let data = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(patch, 0, size, mut data)? != size { fail invalid() }
+    let path = j.inputs[0]
+    let src = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move src)
+    let dst = std.sys.Fs.open(join(dir, "patched-${base(path)}"), .ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move dst)
+    let len = std.sys.Fs.stat_fd(src)?.len
+    let m = Meter { id: j.id, total: len }
+    let buf = std.bytes.Bytes.with_capacity(4194304)
+    transfer(src, dst, len, mut buf, mut m, bus, "复制中")?
+    apply_ips(dst, data.view_of(), bus, j.id)?
+    std.sys.Fs.sync(dst, .Ordered)?
+}
+
+struct Entry {
+    name: str
+    start: u64
+    length: u64
+}
+
+fn read_exact(fd: std.os.Fd, at: u64, n: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let bytes = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, at, n, mut bytes)? != n { fail invalid() }
+    bytes
+}
+
+fn safe_name(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains("/") &&
+        !name.contains("\\") && !name.contains(":") && !name.ends_with(".") &&
+        !name.ends_with(" ") && name.len() <= 240
+}
+
+// HFS0 offsets are relative to the end of the current directory header.
+fn partition(fd: std.os.Fd, at: u64, size: u64) -> Vec<Entry>
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if size < 16 { fail invalid() }
+    let hdr = read_exact(fd, at, 16)?
+    if !std.bytes.starts_with(hdr.view_of(), "HFS0") { fail invalid() }
+    let count = std.bytes.load_u32_le(hdr.view_of(), 4).to_u64()
+    let names = std.bytes.load_u32_le(hdr.view_of(), 8).to_u64()
+    let offset = 16 + count * 64
+    let start = offset + names
+    if count > 16384 || names > 4194304 || start > size { fail invalid() }
+    let table = read_exact(fd, at, start)?
+    let bytes = table.view_of()
+    let entries = Vec.new<Entry>()
+    for i in 0..count {
+        let pos = 16 + i * 64
+        let relative = std.bytes.load_u64_le(bytes, pos)
+        let len = std.bytes.load_u64_le(bytes, pos + 8)
+        let index = std.bytes.load_u32_le(bytes, pos + 16).to_u64()
+        if index >= names || relative > size - start || len > size - start - relative {
+            fail invalid()
+        }
+        let lo = offset + index
+        let hi = std.bytes.find_byte(bytes, lo, std.num.min(start, lo + 241), 0)
+        if hi >= start || hi - lo > 240 { fail invalid() }
+        let name = std.text.from_utf8_slice(bytes[lo..hi]) ?? fail invalid()
+        if !safe_name(name) { fail invalid() }
+        entries.push(Entry { name: move name, start: at + start + relative, length: len })
+    }
+    entries
+}
+
+pub fn firmware(j: Job, dir: str, bus: Bus)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    let input = j.inputs[0]
+    let src = std.sys.Fs.open(input, .Read)?
+    defer std.sys.Fs.close_quiet(move src)
+    let size = std.sys.Fs.stat_fd(src)?.len
+    let header = read_exact(src, 256, 64)?
+    if !std.bytes.starts_with(header.view_of(), "HEAD") { fail invalid() }
+    let root = std.bytes.load_u64_le(header.view_of(), 48)
+    if root >= size { fail invalid() }
+    for entry in partition(src, root, size - root)? {
+        if entry.name != "update" { continue }
+        let contents = partition(src, entry.start, entry.length)?
+        if contents.is_empty() { break }
+        let folder = join(dir, "${stem(input)}-update")
+        std.sys.Fs.create_dir_mode(folder, 493)?
+        let m = Meter { id: j.id, total: 0 }
+        for e in contents {
+            if e.length > entry.length - m.total { fail invalid() }
+            m.total += e.length
+        }
+        let buf = std.bytes.Bytes.with_capacity(4194304)
+        for e in contents {
+            let dst = std.sys.Fs.open(join(folder, e.name), .CreateNew)?
+            defer std.sys.Fs.close_quiet(move dst)
+            let done = 0u64
+            while done < e.length {
+                guard(bus, j.id)?
+                buf.clear()
+                let n = std.num.min(e.length - done, 4194304u64)
+                if std.sys.Fs.read_at(src, e.start + done, n, mut buf)? != n { fail invalid() }
+                std.sys.Fs.write_all(dst, buf.view_of())?
+                done += n
+                advance(mut m, bus, n, "复制更新分区")?
+            }
+            std.sys.Fs.sync(dst, .Ordered)?
+        }
+        return
+    }
+    fail Problem { text: "未找到非空更新分区" }
+}

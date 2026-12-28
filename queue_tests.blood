@@ -1,0 +1,131 @@
+namespace nxbatch
+
+fn sample(id: u64, name: str) -> Job {
+    Job { id, tool: catalog()[0].clone(), inputs: [name.clone()] }
+}
+
+test "three concurrent tasks by default with independent thread budgets" {
+    assert Prefs {}.parallel == 3
+    assert Prefs {}.level == 18
+    assert MAX_JOBS == 10
+    assert MAX_LEVEL == 19
+    assert threads_for(20, 3) == 6
+    assert threads_for(1, 10) == 1
+    let s = State { running: true, cpu: 20 }
+    let bus = Bus.open()
+    defer Bus.release(move bus)
+    for i in 1..=6 {
+        s.rows.push(Row { job: sample(i, "$i.xci") })
+    }
+    dispatch(mut s, bus, 100)
+    assert count_active(s) == 3
+    assert count_phase(s, .Waiting) == 3
+    assert s.rows[0].job.threads == 6
+    s.prefs.parallel = 1
+    receive(mut s, bus, .Finished { id: 1, phase: .Done, detail: "ok" }, 200)
+    dispatch(mut s, bus, 200)
+    assert count_active(s) == 2
+    assert count_phase(s, .Waiting) == 3
+    s.prefs.parallel = 4
+    dispatch(mut s, bus, 210)
+    assert count_active(s) == 4
+    assert s.rows[3].job.threads == 5
+}
+
+test "deduplication, cancellation, progress, and retry" {
+    let bus = Bus.open()
+    defer Bus.release(move bus)
+    let s = State { running: true }
+    enqueue(mut s, [sample(0, "a.xci"), sample(0, "a.xci"), sample(0, "b.xci")], "")
+    assert s.rows.len() == 2
+    dispatch(mut s, bus, 1)
+    receive(mut s, bus, .Progress { id: 1, percent: 100, bytes: 77, stage: "writing" }, 2)
+    assert s.rows[0].percent == 99
+    cancel(mut s, bus, 1)
+    assert stopped(bus, 1)
+    assert !stopped(bus, 2)
+    assert s.rows[0].phase == .Stopping
+    receive(mut s, bus, .Finished { id: 1, phase: .Cancelled, detail: "" }, 3)
+    assert !stopped(bus, 1)
+    retry(mut s, 1)
+    assert s.rows[0].phase == .Waiting
+    assert s.rows[0].percent == 0
+    dispatch(mut s, bus, 4)
+    assert count_active(s) == 2
+}
+
+test "cancel all stops dispatch and leaves completed outputs untouched" {
+    let bus = Bus.open()
+    defer Bus.release(move bus)
+    let s = State { running: true }
+    for i in 1..=7 { s.rows.push(Row { job: sample(i, "$i.xci") }) }
+    dispatch(mut s, bus, 100)
+    receive(mut s, bus, .Finished { id: 2, phase: .Done, detail: "two" }, 120)
+    cancel(mut s, bus, 0)
+    assert !s.running
+    assert count_phase(s, .Done) == 1
+    assert count_phase(s, .Cancelled) == 4
+    assert count_phase(s, .Stopping) == 2
+}
+
+test "GUI settings are durable, clamped, and tolerant of unreadable preferences" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("prefs.json")?
+        let s = State { config: path.clone() }
+        s.prefs.parallel = 10
+        s.prefs.level = 18
+        s.prefs.out = "测试目录"
+        save_prefs(s)?
+        let p = load_prefs(path)
+        assert p.level == 18 && p.parallel == 10 && p.out == "测试目录"
+        s.prefs.parallel = 12
+        s.prefs.level = 22
+        save_prefs(s)?
+        assert load_prefs(path).parallel == 10
+        assert load_prefs(path).level == 19
+        s.prefs.parallel = 0
+        s.prefs.level = 0
+        save_prefs(s)?
+        assert load_prefs(path).parallel == 1 && load_prefs(path).level == 1
+        std.sys.write_text(path, "bad json")?
+        assert load_prefs(path).parallel == 3
+    }
+}
+
+test "file name mapping and compatible input filters" {
+    let tools = catalog()
+    let ids = Set.new<str>()
+    for t in tools { assert ids.insert(t.key.clone()) }
+    assert tools.len() == 21
+    assert compatible(tools[0], "backup.XCI")
+    assert !compatible(tools[0], "backup.XCZ")
+    assert is_first("archive.xc0", "xci")
+    assert is_first(join("archive.nsp.parts", "00"), "nsp")
+    assert !is_first(join("archive.nsp.parts", "01"), "nsp")
+    assert join_name("archive.ns0", "nsp") == "archive.nsp"
+    assert join_name("archive.xci.00", "xci") == "archive.xci"
+}
+
+test "compression levels and thread caps are never forwarded for decompression" {
+    let j = sample(1, "A & B.xci")
+    j.threads = 6
+    let cmd = command(j, "output dir")
+    assert cmd.args.contains("-l") && cmd.args.contains("18")
+    assert cmd.args.contains("-t") && cmd.args.contains("6")
+    assert cmd.args.contains("A & B.xci")
+    assert !cmd.args.contains("--overwrite")
+    j.tool = catalog()[1].clone()
+    let restore = command(j, "out")
+    assert restore.args.contains("-D")
+    assert !restore.args.contains("-l")
+    assert !restore.args.contains("-t")
+}
+
+test "closed request channel cancels pending work" {
+    let bus = Bus.open()
+    defer Bus.release(move bus)
+    bus.requests.close()
+    assert stopped(bus, 3)
+}

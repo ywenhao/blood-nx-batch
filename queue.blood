@@ -1,0 +1,171 @@
+namespace nxbatch
+
+pub struct Import {
+    tool: Tool
+    paths: Vec<str>
+    patch: str = ""
+    out: str = ""
+}
+
+pub enum Request {
+    Scan { batch: Import }
+    Run { job: Job }
+}
+
+pub enum Event {
+    Loaded { jobs: Vec<Job>, note: str }
+    Progress { id: u64, percent: u64, bytes: u64, stage: str }
+    Finished { id: u64, phase: Phase, detail: str }
+}
+
+pub struct Bus {
+    requests: std.sync.Channel<Request>
+    events: std.sync.Channel<Event>
+    cancelled: std.sync.Mutex<Set<u64>>
+}
+
+pub fn Bus.open() -> Bus {
+    Bus {
+        requests: std.sync.Channel.new<Request>(0)
+        events: std.sync.Channel.new<Event>(0)
+        cancelled: std.sync.Mutex.new(Set.new<u64>())
+    }
+}
+
+pub fn Bus.release(move bus: Bus) {
+    let Bus { requests, events, cancelled } = move bus
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move events)
+    let _ = std.sync.Mutex.into_inner(move cancelled)
+}
+
+pub fn stopped(bus: Bus, id: u64) -> bool {
+    if bus.requests.is_closed() { return true }
+    bus.cancelled.with { mut ids => ids.contains(id) }
+}
+
+pub fn send_event(bus: Bus, move e: Event) {
+    let _ = bus.events.send(move e)
+}
+
+pub fn count_active(s: State) -> u64 {
+    let n = 0u64
+    for row in s.rows {
+        if active(row.phase) { n += 1 }
+    }
+    n
+}
+
+pub fn count_phase(s: State, phase: Phase) -> u64 {
+    let n = 0u64
+    for row in s.rows {
+        if row.phase == phase { n += 1 }
+    }
+    n
+}
+
+pub fn dispatch(mut s: State, bus: Bus, now: u64) {
+    if !s.running { return }
+    let busy = count_active(s)
+    for row in mut s.rows {
+        if busy >= s.prefs.parallel { break }
+        if row.phase != .Waiting { continue }
+        row.job.threads = threads_for(s.cpu, s.prefs.parallel)
+        row.job.level = s.prefs.level
+        row.job.engine = s.engine.clone()
+        row.job.out = s.prefs.out.clone()
+        row.started = now
+        row.elapsed = 0
+        row.stage = "进行中"
+        row.phase = .Running
+        let _ = bus.requests.send(Request.Run { job: row.job.clone() })
+        busy += 1
+    }
+    if busy == 0 && s.scanning == 0 {
+        s.running = false
+        s.notice = "已完成 ${count_phase(s, .Done)} 项，失败 ${count_phase(s, .Error)} 项"
+    }
+}
+
+pub fn cancel(mut s: State, bus: Bus, id: u64) {
+    if id == 0 { s.running = false }
+    for row in mut s.rows {
+        if id != 0 && row.job.id != id { continue }
+        if row.phase == .Waiting {
+            row.phase = .Cancelled
+        } else if row.phase == .Running {
+            row.phase = .Stopping
+            bus.cancelled.with { mut ids => let _ = ids.insert(row.job.id) }
+        }
+    }
+}
+
+pub fn retry(mut s: State, id: u64) {
+    for row in mut s.rows {
+        if id != 0 && row.job.id != id { continue }
+        if row.phase == .Error || row.phase == .Cancelled {
+            row.phase = .Waiting
+            row.percent = 0
+            row.bytes = 0
+            row.result = ""
+            row.stage = ""
+            row.elapsed = 0
+            s.running = true
+        }
+    }
+}
+
+pub fn enqueue(mut s: State, move jobs: Vec<Job>, note: str) {
+    let added = 0u64
+    let seen = Set.new<str>()
+    for row in s.rows {
+        if row.phase == .Waiting || active(row.phase) {
+            let _ = seen.insert(job_key(row.job))
+        }
+    }
+    for job in mut jobs {
+        if !seen.insert(job_key(job)) { continue }
+        job.id = s.next_id
+        s.next_id += 1
+        s.rows.push(Row { job: job.clone() })
+        added += 1
+    }
+    s.notice = "新增 $added 项  $note"
+    if added > 0 { s.page = (s.rows.len() - 1) / PAGE_SIZE }
+}
+
+fn job_key(job: Job) -> str {
+    "${job.tool.key}\0${job.patch}\0${std.text.join(job.inputs, "\0")}"
+}
+
+pub const PAGE_SIZE: u64 = 50
+
+pub fn receive(mut s: State, bus: Bus, move event: Event, now: u64) {
+    match move event {
+        .Loaded { jobs, note } => {
+            if s.scanning > 0 { s.scanning -= 1 }
+            enqueue(mut s, move jobs, note)
+        }
+        .Progress { id, percent, bytes, stage } => {
+            for row in mut s.rows {
+                if row.job.id != id || !active(row.phase) { continue }
+                row.stage = move stage
+                row.percent = std.num.min(99u64, percent)
+                row.bytes = bytes
+                row.elapsed = now - std.num.min(now, row.started)
+                break
+            }
+        }
+        .Finished { id, phase, detail } => {
+            bus.cancelled.with { mut ids => let _ = ids.remove(id) }
+            for row in mut s.rows {
+                if row.job.id != id { continue }
+                row.phase = phase
+                row.elapsed = now - std.num.min(now, row.started)
+                row.result = move detail
+                if phase == .Done { row.percent = 100 }
+                break
+            }
+        }
+    }
+}

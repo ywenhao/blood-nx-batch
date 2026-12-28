@@ -1,0 +1,94 @@
+namespace nxbatch
+
+pub fn is_first(path: str, dest: str) -> bool {
+    let ext = suffix(path)
+    let split = if dest == "xci" { "xc0" } else { "ns0" }
+    if ext == split { return true }
+    let file = base(path)
+    if file == "00" || file == "0" {
+        let dir = parent(path)
+        return suffix(dir) == dest || suffix(stem(dir)) == dest
+    }
+    (ext == "00" || ext == "0" || ext == "001") && suffix(stem(path)) == dest
+}
+
+pub fn compatible(tool: Tool, path: str) -> bool {
+    let ext = suffix(path)
+    match tool.op {
+        .Join => is_first(path, tool.dest)
+        .Pack => ext == "nsp" || ext == tool.ext
+        .Digest => ext != "sha256"
+        .Patch => ext != "ips"
+        .Check => ext == "nsp" || ext == "nsz" || ext == "xci" || ext == "xcz" ||
+            ext == "nx" || ext == "nup"
+        _ => tool.ext == ext
+    }
+}
+
+fn candidate(t: Tool, path: str, patch: str) -> Job {
+    Job { id: 0, tool: t.clone(), inputs: [path.clone()], patch: patch.clone() }
+}
+
+// Directory traversal runs on the same worker pool as conversions. Each directory
+// entry is checked without following symlinks, including links back to the root.
+pub fn collect(batch: Import, bus: Bus) -> Event needs { std.sys.Fs } {
+    let pending = batch.paths.clone()
+    let visited = Set.new<str>()
+    let paths = Vec.new<str>()
+    let skipped = 0u64
+    let ignored = if batch.out.is_empty() { "" } else {
+        std.sys.Fs.resolve(batch.out) ?? batch.out.clone()
+    }
+    while !pending.is_empty() && !bus.requests.is_closed() {
+        let path = pending.pop() ?? break
+        let info = std.sys.Fs.lstat(path) catch {
+            std.sys.IoError { .. } => { skipped += 1; continue }
+        }
+        let full = std.sys.Fs.resolve(path) ?? path.clone()
+        if !visited.insert(full.clone()) { continue }
+        if info.kind is .Dir {
+            if accepts_dir(batch.tool.op) {
+                paths.push(move full)
+                continue
+            }
+            let entries = std.sys.Fs.list(full) catch {
+                std.sys.IoError { .. } => { skipped += 1; continue }
+            }
+            for e in entries {
+                if e.kind is .Symlink || e.name.starts_with(".nx-batch-") { continue }
+                let child = join(full, e.name)
+                if e.kind is .Dir && (e.name == "NX Batch" || child == ignored) { continue }
+                pending.push(move child)
+            }
+        } else if info.kind is .File && !accepts_dir(batch.tool.op) &&
+            compatible(batch.tool, full) && full != batch.patch {
+            paths.push(move full)
+        } else {
+            skipped += 1
+        }
+    }
+    paths.sort()
+    let jobs = Vec.new<Job>()
+    if batch.tool.op is .Pack {
+        if paths.len() < 2 {
+            return .Loaded { jobs: [], note: "请一起选择本体及至少一个更新或 DLC" }
+        }
+        let first = 0u64
+        while first < paths.len() && suffix(paths[first]) != batch.tool.ext { first += 1 }
+        if first == paths.len() {
+            return .Loaded { jobs: [], note: "缺少 ${batch.tool.ext} 本体文件" }
+        }
+        if first > 0 {
+            let chosen = paths[first].clone()
+            paths[first] = paths[0].clone()
+            paths[0] = move chosen
+        }
+        jobs.push(Job { id: 0, tool: batch.tool.clone(), inputs: move paths })
+    } else {
+        for p in paths { jobs.push(candidate(batch.tool, p, batch.patch)) }
+    }
+    let note = if jobs.is_empty() {
+        "未找到可读且符合当前操作的文件"
+    } else if skipped > 0 { "已跳过 $skipped 项" } else { "" }
+    Event.Loaded { jobs: move jobs, note: move note }
+}

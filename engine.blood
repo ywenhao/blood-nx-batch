@@ -1,0 +1,129 @@
+namespace nxbatch
+
+pub fn command(j: Job, dir: str) -> std.sys.Command {
+    let cmd = std.sys.command(j.engine)
+    std.sys.arg(mut cmd, "--machine-readable")
+    match j.tool.op {
+        .Compress => std.sys.arg(mut cmd, "-C")
+        .Restore | .Expand => std.sys.arg(mut cmd, "-D")
+        .Convert => {
+            std.sys.arg(mut cmd, "--convert")
+            if j.tool.dest == "xci" { std.sys.arg(mut cmd, "--to-xci") }
+        }
+        .Check => std.sys.arg(mut cmd, "-V")
+        .Pack => {
+            let name = expected_name(j)
+            std.sys.arg(mut cmd, "--pack")
+            std.sys.arg(mut cmd, join(dir, name))
+        }
+        .Unpack => std.sys.arg(mut cmd, "--split")
+        .Nup => {
+            std.sys.arg(mut cmd, "--nup")
+            std.sys.arg(mut cmd, "--no-nup-icon")
+        }
+        .Nx => std.sys.arg(mut cmd, "--to-nx")
+        _ => {}
+    }
+    if j.tool.op == .Compress || j.tool.op == .Nup || j.tool.op == .Nx {
+        std.sys.arg(mut cmd, "-l")
+        std.sys.arg(mut cmd, "${j.level}")
+        std.sys.arg(mut cmd, "-t")
+        std.sys.arg(mut cmd, "${j.threads}")
+    }
+    if !(j.tool.op is .Check) && !(j.tool.op is .Pack) {
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, dir)
+    }
+    for path in j.inputs { std.sys.arg(mut cmd, path) }
+    cmd
+}
+
+struct Report {
+    complete: bool = false
+    success: bool = false
+    error: str = ""
+    last: u64 = 0
+}
+
+fn read_line(mut report: Report, line: [u8], bus: Bus, id: u64) needs { std.sys.Clock } {
+    if line.len() == 0 { return }
+    let json = std.json.Cursor.new(line)
+    let kind = (json.field("type") ?? json).as_str() ?? ""
+    if kind == "progress" {
+        let now = std.sys.Clock.now()
+        if now >= report.last && now - report.last < 100000000 { return }
+        report.last = now
+        let step = (json.field("step") ?? json).as_str() ?? "进行中"
+        let pct = (json.field("percent") ?? json).as_f64() ?? 0.0
+        let done = (json.field("done") ?? json).as_u64() ?? 0
+        send_event(bus, .Progress {
+            id, percent: std.num.clamp(pct, 0.0, 100.0).to_u64(), bytes: done, stage: step
+        })
+    } else if kind == "complete" {
+        let result = (json.field("result") ?? json).as_str() ?? ""
+        if result == "ok" { report.complete = true }
+        else { report.error = (json.field("note") ?? json).as_str() ?? "处理工具跳过了该文件" }
+    } else if kind == "summary" {
+        report.success = (json.field("success") ?? json).as_bool() ?? false
+    } else if kind == "error" {
+        report.error = (json.field("message") ?? json).as_str() ?? "处理工具报告错误"
+    } else if kind.is_empty() {
+        report.error = std.text.from_utf8_lossy(line)
+    }
+}
+
+fn drain(mut child: std.sys.IoChild, mut report: Report, bus: Bus, id: u64)
+    needs { std.sys.Clock } fails { std.sys.IoError, Halt } {
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let line = std.bytes.Bytes.new()
+    loop {
+        guard(bus, id)?
+        buf.clear()
+        let n = child.read_stdout_within(mut buf, 100000000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        }
+        if n == 0 { break }
+        let pos = 0u64
+        while pos < n {
+            let end = std.bytes.find_byte(buf.view_of(), pos, n, 10)
+            if line.len() + end - pos <= 1048576 { line.push_bytes(buf.view_range(pos, end)) }
+            if end < n {
+                read_line(mut report, line.view_of(), bus, id)
+                line.clear()
+            }
+            pos = end + 1
+        }
+    }
+    read_line(mut report, line.view_of(), bus, id)
+    while child.wait_within(100000000)?.is_none() { guard(bus, id)? }
+}
+
+pub fn external(j: Job, dir: str, bus: Bus)
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    let cmd = command(j, dir)
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .MergeStdout,
+        own_group: true, reset_sigpipe: true
+    }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { .. } => fail Problem { text: "无法启动转换程序，请检查安装和执行权限" }
+    }
+    let report = Report {}
+    try {
+        drain(mut child, mut report, bus, j.id)?
+    } catch {
+        Halt {} => { std.sys.IoChild.abort(move child); fail Halt {} }
+        std.sys.IoError { kind, path } => {
+            std.sys.IoChild.abort(move child)
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    let status = std.sys.IoChild.close_exit(move child)?
+    if !(status is .Code { code: 0 }) || !report.success || !report.complete || !report.error.is_empty() {
+        let detail = if report.error.is_empty() { "转换程序未确认处理成功" }
+            else if report.error.contains("prod.keys") { "缺少读取此容器需要的本地密钥，无法处理" }
+            else { report.error.replace("nxpress: ", "").replace("NXPress", "转换程序").replace("nxpress", "转换程序") }
+        fail Problem { text: move detail }
+    }
+}

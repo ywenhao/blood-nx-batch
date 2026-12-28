@@ -1,0 +1,103 @@
+namespace nxbatch
+
+shareable extern service Commit {
+    fn publish(@ptr from: [u8], @ptr to: [u8]) -> i32 = "nx_publish"
+}
+
+fn publish(src: str, target: str) needs { Commit } fails { std.sys.IoError } {
+    if src.contains("\0") || target.contains("\0") { fail std.sys.io(.Invalid, target) }
+    let result = Commit.publish("$src\0", "$target\0")
+    if result == 1 { fail std.sys.io(.Exists, target) }
+    if result != 0 { fail std.sys.io(.Denied, target) }
+}
+
+// Avoid the full conversion cost for a predictable collision. The final move
+// is still exclusive because other workers can finish during processing.
+fn expected_name(j: Job) -> str {
+    let file = j.inputs[0]
+    match j.tool.op {
+        .Compress | .Restore | .Convert => "${stem(file)}.${j.tool.dest}"
+        .Split => "${base(file)}.parts"
+        .Join => join_name(file, j.tool.dest)
+        .Digest => "${base(file)}.sha256"
+        .Patch => "patched-${base(file)}"
+        .Firmware => "${stem(file)}-update"
+        .Pack => "${stem(file)}-merged.${j.tool.dest}"
+        .Unpack => "${stem(file)}-${j.tool.key}"
+        _ => ""
+    }
+}
+
+pub fn execute(j: Job, bus: Bus) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Commit }
+    fails { std.sys.IoError, Problem, Halt } {
+    guard(bus, j.id)?
+    if j.tool.op == .Check {
+        external(j, "", bus)?
+        return "校验通过  ${j.inputs[0]}"
+    }
+    let out = std.sys.Fs.resolve(output_dir(j))?
+    if accepts_dir(j.tool.op) {
+        let source = j.inputs[0]
+        let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+        let target = if std.os.target() is .Windows { std.text.lower(out) } else { out.clone() }
+        let root = if std.os.target() is .Windows { std.text.lower(source) } else { source.clone() }
+        if target == root || target.starts_with("$root$sep") {
+            fail Problem { text: "归档的输出目录必须在源文件夹之外" }
+        }
+    }
+    let name = expected_name(j)
+    if !name.is_empty() {
+        let target = join(out, name)
+        if std.sys.Fs.exists(target)? { fail std.sys.io(.Exists, target) }
+    }
+    std.sys.Fs.make_dir_all(out)?
+    let (pid, nonce) = std.sys.Fs.temp_seed(out)
+    let temp = join(out, ".nx-batch-$pid-${j.id}-$nonce")
+    std.sys.Fs.create_dir_mode(temp, 448)?
+    defer { std.sys.Fs.remove_tree(temp) ?? () }
+
+    match j.tool.op {
+        .Split => split_file(j, temp, bus)?
+        .Join => join_files(j, temp, bus)?
+        .Digest => digest(j, temp, bus)?
+        .Firmware => firmware(j, temp, bus)?
+        .Patch => patch_file(j, temp, bus)?
+        _ => external(j, temp, bus)?
+    }
+    guard(bus, j.id)?
+    let entries = std.sys.Fs.list(temp)?
+    if entries.is_empty() { fail Problem { text: "处理结束但未生成文件" } }
+    for e in entries {
+        if !(e.kind is .Dir) && !(e.kind is .File) {
+            fail Problem { text: "工具生成了不支持的文件类型" }
+        }
+    }
+    if entries.len() > 1 || j.tool.op == .Unpack {
+        let folder = join(out, "${stem(j.inputs[0])}-${j.tool.key}")
+        publish(temp, folder)?
+        return folder
+    }
+    let file = entries[0].name
+    if !j.tool.dest.is_empty() && suffix(file) != j.tool.dest {
+        fail Problem { text: "生成的文件与请求的格式不符" }
+    }
+    let target = join(out, file)
+    publish(join(temp, file), target)?
+    target
+}
+
+pub fn process(j: Job, bus: Bus) -> Event needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Commit } {
+    let id = j.id
+    try {
+        let path = execute(j, bus)?
+        Event.Finished { id, phase: .Done, detail: move path }
+    } catch {
+        Halt {} => Event.Finished { id, phase: .Cancelled, detail: "已取消" }
+        Problem { text } => Event.Finished { id, phase: .Error, detail: move text }
+        std.sys.IoError { kind, path } => {
+            let detail = io_detail(std.sys.IoError { kind, path })
+            Event.Finished { id, phase: .Error, detail: move detail }
+        }
+    }
+}

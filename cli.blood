@@ -1,0 +1,71 @@
+namespace nxbatch
+
+pub fn usage(tools: Vec<Tool>) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("nx-batch --run TOOL [--jobs 1..10] [--out DIR] [--level 1..19] [--ips FILE] FILE...")
+    for t in tools { std.sys.Stdio.eprintln("  ${t.key}    ${t.title}") }
+}
+
+fn invalid_option(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    2
+}
+
+pub fn cli(mut s: State, bus: Bus, args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if args[0] != "--run" || args.len() < 3 {
+        usage(s.tools)
+        return if args[0] == "--help" { 0u8 } else { 2u8 }
+    }
+    let selection = 0u64
+    while selection < s.tools.len() && s.tools[selection].key != args[1] { selection += 1 }
+    if selection == s.tools.len() { return invalid_option("未知工具  ${args[1]}") }
+    let paths = Vec.new<str>()
+    let patch = ""
+    let part = FAT32_PART
+    let i = 2u64
+    let options = true
+    s.prefs = Prefs {}
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if !options || !arg.starts_with("--") {
+            paths.push(arg.clone())
+            continue
+        }
+        if arg == "--" { options = false; continue }
+        if i >= args.len() { return invalid_option("缺少参数  $arg") }
+        let value = args[i]
+        i += 1
+        if arg == "--jobs" { s.prefs.parallel = std.num.parse_u64(value) ?? 0 }
+        else if arg == "--out" { s.prefs.out = value.clone() }
+        else if arg == "--level" { s.prefs.level = std.num.parse_u64(value) ?? 0 }
+        else if arg == "--ips" { patch = std.sys.Fs.resolve(value) ?? value.clone() }
+        else if arg == "--part-size" { part = std.num.parse_u64(value) ?? 0 }
+        else { return invalid_option("未知参数  $arg") }
+    }
+    if s.prefs.parallel == 0 || s.prefs.parallel > MAX_JOBS || s.prefs.level == 0 ||
+        s.prefs.level > MAX_LEVEL || part == 0 || part > FAT32_PART || paths.is_empty() ||
+        (patch.is_empty() && s.tools[selection].op == .Patch) {
+        return invalid_option("请检查文件、并发数、压缩等级或分卷大小")
+    }
+    let batch = Import {
+        tool: s.tools[selection].clone(), paths: move paths, patch: move patch, out: s.prefs.out.clone()
+    }
+    receive(mut s, bus, collect(batch, bus), std.sys.Clock.now())
+    std.sys.Stdio.eprintln(s.notice)
+    if s.rows.is_empty() { return 2 }
+    for row in mut s.rows { row.job.part_size = part }
+    s.running = true
+    dispatch(mut s, bus, std.sys.Clock.now())
+    while s.running {
+        let e = bus.events.recv() ?? return 1
+        if e is .Finished { id, phase, detail } {
+            let tag = if phase == .Done { "OK" } else { "ERROR" }
+            std.sys.Stdio.eprintln("[$id] $tag  $detail")
+        }
+        let now = std.sys.Clock.now()
+        receive(mut s, bus, move e, now)
+        dispatch(mut s, bus, now)
+    }
+    if count_phase(s, .Done) == s.rows.len() { 0 } else { 1 }
+}

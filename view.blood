@@ -1,0 +1,52 @@
+namespace nxbatch
+
+pub fn screenshot(s: State, path: str) -> u8 needs { ui.WindowHost } {
+    let sh = ui.Window.open(1030.0, 800.0, "NX Batch", .Dark, .Headless { scale: .Scale1x })
+    defer sh.close()
+    if !sh.is_open() { return 2 }
+    fonts(mut sh)
+    let scene = ui.Scene.open<Msg>(4096, 1030.0, 800.0)
+    let kind = scene.step_host_with(s, mut sh, draw)
+    let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
+    if sh.screenshot(path) { 0 } else { 3 }
+}
+
+fn fonts(mut sh: ui.Window) needs { ui.WindowHost } {
+    let names = ["Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei UI",
+        "Microsoft YaHei", "PingFang SC", "WenQuanYi Micro Hei", "Droid Sans Fallback"]
+    for name in names {
+        if sh.font(ui.FACE_USER, name, ui.FACE_REGULAR) {
+            let _ = sh.font(ui.FACE_USER + 1, name, ui.FACE_BOLD)
+            return
+        }
+    }
+}
+
+pub fn window(mut s: State, bus: Bus) -> u8
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, ui.desktop.Host, ui.WindowHost } {
+    let sh = ui.Window.open(1030.0, 800.0, "NX Batch", .Dark,
+        .Standard { min_w_pt: 830.0, min_h_pt: 680.0 })
+    defer sh.close()
+    if !sh.is_open() { return 2 }
+    fonts(mut sh)
+    let scene = ui.Scene.open<Msg>(4096, 1030.0, 800.0)
+    let (driver, pump) = ui.engine.RunDriver.begin(mut sh, mut scene, 100)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw(s, mut scene.draft)
+                let (next, action) = ui.engine.RunDriver.after_draw(move driver, mut sh, mut scene, 100)
+                driver = move next
+                pump = move action
+            }
+            .On { msg } => {
+                let cmds = ui.dispatch_prepare(mut scene)
+                update(mut s, move msg, mut cmds, bus)
+                ui.dispatch_commit(mut scene, move cmds)
+                pump = .Draw
+            }
+        }
+    }
+    0
+}

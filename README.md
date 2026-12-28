@@ -10,9 +10,7 @@ At startup, the app and command line use **Simplified Chinese** when the system'
 
 ## Quick start
 
-For a bilingual build, download the package for your platform from the latest successful [GitHub Actions run on `main`](https://github.com/ywenhao/nx-batch/actions/workflows/native.yml). Published builds are also available under [Releases](https://github.com/ywenhao/nx-batch/releases/latest). The v0.1.0 release is Chinese-only.
-
-Extract the package and keep the entire folder together.
+Download the package for your platform from [Releases](https://github.com/ywenhao/nx-batch/releases/latest). Version 0.1.1 and later include both English and Simplified Chinese. Extract the package and keep the entire folder together.
 
 | Platform | Launch | Requirements |
 | --- | --- | --- |

@@ -10,7 +10,7 @@
 
 ## 使用
 
-双语支持已加入 `main` 分支。需要双语版时，可从 [GitHub Actions](https://github.com/ywenhao/nx-batch/actions/workflows/native.yml) 下载最近一次成功构建的对应平台包。v0.1.0 发布包仅支持中文。
+从 v0.1.1 起，所有平台的发布包都包含简体中文和英文。
 
 1. 在 [Releases](https://github.com/ywenhao/nx-batch/releases/latest) 下载对应系统的便携包，解压后保留整个目录。Linux 运行 `nx-batch`，Windows 运行 `nx-batch.exe`，macOS 打开 `NX Batch.app`。macOS 包采用本机签名，未做 Apple 公证。Linux 转换容器需要 WebKitGTK 4.1，选择文件需要 KDialog 或 Zenity。
 2. 在 XCI、NSP 或工具栏里选择操作，点击 **添加文件** 多选，或用 **添加文件夹** 递归扫描。可以切换工具继续添加，已入队的任务保留原有操作。

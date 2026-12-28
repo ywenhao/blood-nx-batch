@@ -100,35 +100,42 @@ def main():
     name = "nx-batch.exe" if SYSTEM == "Windows" else "nx-batch"
     binary = args.binary or ROOT / "build" / name
     system = "macos" if SYSTEM == "Darwin" else SYSTEM.lower()
-    dist = ROOT / "dist" / f"nx-batch-{system}-{ARCH}"
-    dist.mkdir(parents=True, exist_ok=True)
-    folder = dist
-    if SYSTEM == "Darwin":
-        app = dist / "NX Batch.app"
-        folder = app / "Contents" / "MacOS"
-        folder.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT / "scripts" / "Info.plist", app / "Contents" / "Info.plist")
-    exe = folder / name
-    shutil.copy2(binary, exe)
-    copy_engine(folder)
-    if SYSTEM == "Linux":
-        with zipfile.ZipFile(renderer()) as archive:
-            (folder / "libwgpu_native.so").write_bytes(archive.read("lib/libwgpu_native.so"))
-        subprocess.run(["patchelf", "--set-rpath", "$ORIGIN", exe], check=True)
-    if SYSTEM == "Darwin":
-        subprocess.run(["codesign", "--force", "--sign", "-", app], check=True)
+    dest = ROOT / "dist" / f"nx-batch-{system}-{ARCH}"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    # Archive only this build. A previously unpacked app may contain local data.
+    with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
+        dist = Path(temp) / dest.name
+        dist.mkdir()
+        folder = dist
+        if SYSTEM == "Darwin":
+            app = dist / "NX Batch.app"
+            folder = app / "Contents" / "MacOS"
+            folder.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / "scripts" / "Info.plist", app / "Contents" / "Info.plist")
+        exe = folder / name
+        shutil.copy2(binary, exe)
+        copy_engine(folder)
+        if SYSTEM == "Linux":
+            with zipfile.ZipFile(renderer()) as archive:
+                (folder / "libwgpu_native.so").write_bytes(archive.read("lib/libwgpu_native.so"))
+            subprocess.run(["patchelf", "--set-rpath", "$ORIGIN", exe], check=True)
+        if SYSTEM == "Darwin":
+            subprocess.run(["codesign", "--force", "--sign", "-", app], check=True)
 
-    shutil.copytree(ROOT / "docs" / "licenses", dist / "licenses", dirs_exist_ok=True)
-    shutil.copyfile(ROOT / "docs" / "NOTICE.md", dist / "NOTICE.md")
-    subprocess.run([exe, "--help"], check=True)
-    if SYSTEM == "Darwin":
-        subprocess.run(
-            ["ditto", "-c", "-k", "--keepParent", dist, f"{dist}.zip"], check=True
-        )
-    else:
-        fmt = "zip" if SYSTEM == "Windows" else "gztar"
-        shutil.make_archive(str(dist), fmt, dist.parent, dist.name)
-    print(f"Ready: {exe}")
+        (dist / "licenses").mkdir()
+        for notice in ("blood.txt", "nxpress.txt", "unicode.txt", "wgpu-native.txt"):
+            shutil.copyfile(ROOT / "docs" / "licenses" / notice, dist / "licenses" / notice)
+        shutil.copyfile(ROOT / "docs" / "NOTICE.md", dist / "NOTICE.md")
+        subprocess.run([exe, "--help"], check=True)
+        if SYSTEM == "Darwin":
+            package = dist.with_suffix(".zip")
+            subprocess.run(["ditto", "-c", "-k", "--keepParent", dist, package], check=True)
+        else:
+            fmt = "zip" if SYSTEM == "Windows" else "gztar"
+            package = Path(shutil.make_archive(str(dist), fmt, dist.parent, dist.name))
+        shutil.copytree(dist, dest, dirs_exist_ok=True)
+        package.replace(dest.parent / package.name)
+        print(f"Ready: {dest / exe.relative_to(dist)}")
 
 
 if __name__ == "__main__":

@@ -51,7 +51,12 @@ pub fn cli(mut s: State, bus: Bus, args: Vec<str>) -> u8
     let batch = Import {
         tool: s.tools[selection].clone(), paths: move paths, patch: move patch, out: s.prefs.out.clone()
     }
-    receive(mut s, bus, collect(batch, bus), std.sys.Clock.now())
+    let scanned = collect(batch, bus)
+    let partial = match scanned {
+        .Loaded { unreadable, .. } => unreadable > 0
+        _ => false
+    }
+    receive(mut s, bus, move scanned, std.sys.Clock.now())
     std.sys.Stdio.eprintln(s.notice)
     if s.rows.is_empty() { return 2 }
     for row in mut s.rows { row.job.part_size = part }
@@ -67,5 +72,5 @@ pub fn cli(mut s: State, bus: Bus, args: Vec<str>) -> u8
         receive(mut s, bus, move e, now)
         dispatch(mut s, bus, now)
     }
-    if count_phase(s, .Done) == s.rows.len() { 0 } else { 1 }
+    if !partial && count_phase(s, .Done) == s.rows.len() { 0 } else { 1 }
 }

@@ -6,7 +6,7 @@
 
 ## 使用
 
-1. 在 GitHub Actions 的 **Native packages** 中选择对应系统的产物，解压后保留整个目录。Linux 运行 `nx-batch`，Windows 运行 `nx-batch.exe`，macOS 打开 `NX Batch.app`。macOS 包采用本机签名，未做 Apple 公证。
+1. 在 [Releases](https://github.com/ywenhao/nx-batch/releases/latest) 下载对应系统的便携包，解压后保留整个目录。Linux 运行 `nx-batch`，Windows 运行 `nx-batch.exe`，macOS 打开 `NX Batch.app`。macOS 包采用本机签名，未做 Apple 公证。Linux 转换容器需要 WebKitGTK 4.1，选择文件需要 KDialog 或 Zenity。
 2. 在 XCI、NSP 或工具栏里选择操作，点击 **添加文件** 多选，或用 **添加文件夹** 递归扫描。可以切换工具继续添加，已入队的任务保留原有操作。
 3. 选择输出目录和并发数，点击 **开始处理**。默认把结果放进源文件旁的 `NX Batch` 文件夹。每项任务在启动时读取当时的输出目录、压缩等级和线程预算。
 4. 点文件名或状态查看详情，完成后点 **定位** 打开输出位置。暂停队列会停止派发新任务。取消会中断选定的任务，取消和失败的任务均可重试。
@@ -55,15 +55,15 @@ nx-batch --run nsz --level 18 --jobs 3 --out ./compressed ./source
 nx-batch --run ips --ips ./change.ips --out ./patched ./sample.bin
 ```
 
-退出码 0 表示所有任务成功，1 表示存在处理错误，2 表示参数无效或无匹配输入。命令行接受多条输入路径，`--part-size` 可指定分卷字节数。
+退出码 0 表示所有任务成功，1 表示存在处理错误或部分输入无法读取，2 表示参数无效或无匹配输入。命令行接受多条输入路径，`--part-size` 可指定分卷字节数。合入更新与 DLC 时，若有输入无法读取，整组将停止，避免生成缺少内容的包。
 
 ## 构建和测试
 
 安装 [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) 及 [pkg/ui 所需的原生依赖](https://github.com/anomalyco/blood/blob/v0.0.25/pkg/ui/README.md#add-it-to-a-project)。Python 3.10 及以上用于打包和端到端测试，运行应用无需 Python。
 
-- Linux 需要 Clang 19+、Wayland、XCB、xkbcommon、FreeType、HarfBuzz、Fontconfig 的开发文件，以及 wgpu-native v29 和 Vulkan 驱动。建议安装 Noto Sans CJK SC。文件对话框使用 KDialog 或 Zenity。打包需要 `patchelf`。
+- Linux 需要 Clang 19+、Wayland、XCB、xkbcommon、FreeType、HarfBuzz、Fontconfig 的开发文件，以及 wgpu-native v29 和 Vulkan 驱动。建议安装 Noto Sans CJK SC。文件对话框使用 KDialog 或 Zenity。容器转换需要 WebKitGTK 4.1，例如 Ubuntu 的 libwebkit2gtk-4.1-0 或 Fedora 的 webkit2gtk4.1。打包需要 `patchelf`。
 - macOS 需要 Xcode Command Line Tools 16.3 或更新版本。
-- Windows 需要 LLVM、MSVC C++ 构建工具和 Windows SDK。请使用 x64 开发者终端，将下方二进制路径中的 `nx-batch` 改为 `nx-batch.exe`。
+- Windows x64 使用 Linux 交叉编译。Blood 0.0.25 在原生 Windows 构建时会遇到 [ui.desktop 的上游问题](https://github.com/anomalyco/blood/issues/214)。在 x86-64 Linux 安装 Blood，执行 `blood pkg fetch` 和 `bash scripts/windows-cross.sh`。脚本校验 LLVM-MinGW 的 SHA-256，编译 Blood 导出的 Windows IR 和原生 C 源码。将 `build/nx-batch.exe` 放入 Windows 检出目录的同名位置，执行 `python scripts/package.py` 和 `python tests/roundtrip.py dist/nx-batch-windows-x86_64/nx-batch.exe --engine`。
 
 ```sh
 blood pkg fetch

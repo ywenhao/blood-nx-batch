@@ -1,6 +1,7 @@
 namespace nxbatch
 
 pub struct Import {
+    epoch: u64 = 0
     tool: Tool
     paths: Vec<str>
     patch: str = ""
@@ -13,7 +14,7 @@ pub enum Request {
 }
 
 pub enum Event {
-    Loaded { jobs: Vec<Job>, note: str }
+    Loaded { epoch: u64, jobs: Vec<Job>, note: str, unreadable: u64 }
     Progress { id: u64, percent: u64, bytes: u64, stage: str }
     Finished { id: u64, phase: Phase, detail: str }
 }
@@ -22,6 +23,7 @@ pub struct Bus {
     requests: std.sync.Channel<Request>
     events: std.sync.Channel<Event>
     cancelled: std.sync.Mutex<Set<u64>>
+    scan_epoch: std.sync.Atomic<u64>
 }
 
 pub fn Bus.open() -> Bus {
@@ -29,14 +31,16 @@ pub fn Bus.open() -> Bus {
         requests: std.sync.Channel.new<Request>(0)
         events: std.sync.Channel.new<Event>(0)
         cancelled: std.sync.Mutex.new(Set.new<u64>())
+        scan_epoch: std.sync.Atomic.new<u64>(0)
     }
 }
 
 pub fn Bus.release(move bus: Bus) {
-    let Bus { requests, events, cancelled } = move bus
+    let Bus { requests, events, cancelled, scan_epoch } = move bus
     std.sync.Channel.release(move requests)
     std.sync.Channel.release(move events)
     let _ = std.sync.Mutex.into_inner(move cancelled)
+    let _ = std.sync.Atomic.into_inner(move scan_epoch)
 }
 
 pub fn stopped(bus: Bus, id: u64) -> bool {
@@ -65,11 +69,12 @@ pub fn count_phase(s: State, phase: Phase) -> u64 {
 }
 
 pub fn dispatch(mut s: State, bus: Bus, now: u64) {
-    if !s.running { return }
     let busy = count_active(s)
     for row in mut s.rows {
         if busy >= s.prefs.parallel { break }
         if row.phase != .Waiting { continue }
+        if !s.running && !row.retry_pending { continue }
+        row.retry_pending = false
         row.job.threads = threads_for(s.cpu, s.prefs.parallel)
         row.job.level = s.prefs.level
         row.job.engine = s.engine.clone()
@@ -81,18 +86,23 @@ pub fn dispatch(mut s: State, bus: Bus, now: u64) {
         let _ = bus.requests.send(Request.Run { job: row.job.clone() })
         busy += 1
     }
-    if busy == 0 && s.scanning == 0 {
+    if s.running && busy == 0 && s.scanning == 0 {
         s.running = false
         s.notice = "已完成 ${count_phase(s, .Done)} 项，失败 ${count_phase(s, .Error)} 项"
     }
 }
 
 pub fn cancel(mut s: State, bus: Bus, id: u64) {
-    if id == 0 { s.running = false }
+    if id == 0 {
+        s.running = false
+        let _ = bus.scan_epoch.fetch_add(1, .AcqRel)
+        s.notice = "已取消队列"
+    }
     for row in mut s.rows {
         if id != 0 && row.job.id != id { continue }
         if row.phase == .Waiting {
             row.phase = .Cancelled
+            row.retry_pending = false
         } else if row.phase == .Running {
             row.phase = .Stopping
             bus.cancelled.with { mut ids => let _ = ids.insert(row.job.id) }
@@ -101,16 +111,18 @@ pub fn cancel(mut s: State, bus: Bus, id: u64) {
 }
 
 pub fn retry(mut s: State, id: u64) {
+    let idle = s.scanning == 0 && count_phase(s, .Waiting) == 0 && count_active(s) == 0
     for row in mut s.rows {
         if id != 0 && row.job.id != id { continue }
         if row.phase == .Error || row.phase == .Cancelled {
+            if idle { s.running = true }
             row.phase = .Waiting
             row.percent = 0
             row.bytes = 0
             row.result = ""
             row.stage = ""
             row.elapsed = 0
-            s.running = true
+            row.retry_pending = true
         }
     }
 }
@@ -142,8 +154,9 @@ pub const PAGE_SIZE: u64 = 50
 
 pub fn receive(mut s: State, bus: Bus, move event: Event, now: u64) {
     match move event {
-        .Loaded { jobs, note } => {
+        .Loaded { epoch, jobs, note, .. } => {
             if s.scanning > 0 { s.scanning -= 1 }
+            if epoch != bus.scan_epoch.load(.Acquire) { return }
             enqueue(mut s, move jobs, note)
         }
         .Progress { id, percent, bytes, stage } => {

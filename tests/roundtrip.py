@@ -12,12 +12,13 @@ from tempfile import TemporaryDirectory
 APP = Path(sys.argv[1]).resolve()
 
 
-def run(*args, expected=0):
+def run(*args, expected=0, env=None):
     proc = subprocess.run(
         [str(APP), "--run", *map(str, args)],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         timeout=60,
+        env=env,
         check=False,
     )
     assert proc.returncode == expected, (args, proc.returncode, proc.stdout)
@@ -104,6 +105,67 @@ def collisions(root):
     assert before == (dest / "same.nsp.sha256").read_bytes()
 
 
+def partial_inputs(root):
+    source = root / "readable.nsp"
+    source.write_bytes(b"still processed")
+    missing = root / "missing.nsp"
+    target = root / "some-missing"
+    log = run("sha256", "--out", target, source, missing, expected=1)
+    assert b"missing.nsp" in log
+    assert (target / "readable.nsp.sha256").is_file()
+    run("pack-nsp", source, root / "a" / "same.nsp", missing, expected=2)
+
+
+def external_parts(root):
+    pieces = root / "external"
+    pieces.mkdir()
+    output = root / "assembled"
+    for prefix, names, dest in [
+        ("title", [".xc0", ".XC1", ".xc2"], "xci"),
+        ("pack", [".NSP.001", ".nsp.002", ".NSP.003"], "nsp"),
+    ]:
+        for n, name in enumerate(names):
+            (pieces / (prefix + name)).write_bytes(bytes([n]) * 8)
+        run(f"join-{dest}", "--out", output, pieces / (prefix + names[0]))
+        (combined,) = output.glob(f"{prefix}.*")
+        assert combined.suffix.lower() == f".{dest}"
+        assert combined.read_bytes() == bytes(8) + b"\x01" * 8 + b"\x02" * 8
+    (pieces / "title.XC1").unlink()
+    run("join-xci", "--out", root / "gap", pieces, expected=1)
+    assert not list((root / "gap").iterdir())
+
+
+def invalid_output(root):
+    # Simulate a successful process with unusable output. The real engine is
+    # exercised independently, including on Windows where scripts are not EXEs.
+    if os.name == "nt":
+        return
+    program = root / "fake-engine"
+    program.write_text(
+        """#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+dst = Path(sys.argv[sys.argv.index("-o") + 1])
+if os.environ["SHAPE"] == "extra":
+    (dst / "one.log").touch()
+    (dst / "two.log").touch()
+elif os.environ["SHAPE"] == "folder":
+    (dst / "input.nsz").mkdir()
+else:
+    (dst / "input.nsz").touch()
+print('{"type":"complete","result":"ok"}')
+print('{"type":"summary","success":true}')
+""",
+        encoding="utf-8",
+    )
+    program.chmod(0o700)
+    for shape in ("empty", "folder", "extra"):
+        out = root / f"invalid-{shape}"
+        env = dict(os.environ, NX_BATCH_ENGINE=str(program), SHAPE=shape)
+        run("nsz", "--out", out, root / "readable.nsp", expected=1, env=env)
+        assert not list(out.iterdir())
+
+
 def engine(root):
     folder = root / "homebrew"
     exefs = folder / "exefs"
@@ -127,6 +189,9 @@ with TemporaryDirectory(prefix="nx-batch-") as directory:
     root = Path(directory)
     formats(root)
     collisions(root)
+    partial_inputs(root)
+    external_parts(root)
+    invalid_output(root)
     if "--engine" in sys.argv[2:]:
         engine(root)
 print("Round-trip checks passed.")

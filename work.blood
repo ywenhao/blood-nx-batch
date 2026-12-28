@@ -68,6 +68,14 @@ pub fn execute(j: Job, bus: Bus) -> str
     guard(bus, j.id)?
     let entries = std.sys.Fs.list(temp)?
     if entries.is_empty() { fail Problem { text: "处理结束但未生成文件" } }
+    if !j.tool.dest.is_empty() {
+        if entries.len() != 1 || !(entries[0].kind is .File) || suffix(entries[0].name) != j.tool.dest {
+            fail Problem { text: "生成的文件与请求的格式不符" }
+        }
+        if std.sys.Fs.stat(join(temp, entries[0].name))?.len == 0 {
+            fail Problem { text: "转换程序生成了空文件" }
+        }
+    }
     for e in entries {
         if !(e.kind is .Dir) && !(e.kind is .File) {
             fail Problem { text: "工具生成了不支持的文件类型" }
@@ -79,9 +87,6 @@ pub fn execute(j: Job, bus: Bus) -> str
         return folder
     }
     let file = entries[0].name
-    if !j.tool.dest.is_empty() && suffix(file) != j.tool.dest {
-        fail Problem { text: "生成的文件与请求的格式不符" }
-    }
     let target = join(out, file)
     publish(join(temp, file), target)?
     target

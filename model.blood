@@ -99,6 +99,7 @@ pub struct Job {
 pub struct Row {
     job: Job
     phase: Phase = .Waiting
+    retry_pending: bool = false
     stage: str = ""
     percent: u64 = 0
     bytes: u64 = 0

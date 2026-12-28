@@ -129,3 +129,89 @@ test "closed request channel cancels pending work" {
     bus.requests.close()
     assert stopped(bus, 3)
 }
+
+test "cancel all discards in-flight import results" {
+    provide { std.sys.Host } {
+        let bus = Bus.open()
+        defer Bus.release(move bus)
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("delayed.xci")?
+        std.sys.write_text(path, "data")?
+        let batch = Import { tool: catalog()[0].clone(), paths: [path.clone()] }
+        let s = State { scanning: 1 }
+        let delayed = collect(batch, bus)
+        cancel(mut s, bus, 0)
+        receive(mut s, bus, move delayed, 10)
+        assert s.rows.is_empty()
+        assert s.scanning == 0
+    }
+}
+
+test "retrying one file does not resume the rest of a paused queue" {
+    let bus = Bus.open()
+    defer Bus.release(move bus)
+    let s = State {}
+    s.rows.push(Row { job: sample(1, "scheduled.xci") })
+    s.rows.push(Row { job: sample(2, "retry.xci"), phase: .Error })
+    retry(mut s, 2)
+    dispatch(mut s, bus, 5)
+    assert s.rows[1].phase == .Running
+    assert s.rows[0].phase == .Waiting
+    receive(mut s, bus, .Finished { id: 2, phase: .Done, detail: "ok" }, 6)
+    dispatch(mut s, bus, 6)
+    assert s.rows[0].phase == .Waiting
+}
+
+test "cancelling a scan does not discard the next import" {
+    let bus = Bus.open()
+    defer Bus.release(move bus)
+    let s = State { scanning: 1 }
+    let old = bus.scan_epoch.load(.Acquire)
+    cancel(mut s, bus, 0)
+    s.scanning += 1
+    let current = bus.scan_epoch.load(.Acquire)
+    receive(mut s, bus, .Loaded {
+        epoch: current, jobs: [sample(0, "current.xci")], note: "", unreadable: 0
+    }, 5)
+    receive(mut s, bus, .Loaded {
+        epoch: old, jobs: [sample(0, "stale.xci")], note: "", unreadable: 0
+    }, 6)
+    dispatch(mut s, bus, 6)
+    assert s.rows.len() == 1
+    assert s.rows[0].job.inputs[0] == "current.xci"
+    assert count_active(s) == 0
+    assert s.scanning == 0
+}
+
+test "queued retries obey the limit and can be cancelled while waiting" {
+    let bus = Bus.open()
+    defer Bus.release(move bus)
+    let s = State { prefs: Prefs { parallel: 1 } }
+    s.rows.push(Row { job: sample(1, "first.xci"), phase: .Error })
+    s.rows.push(Row { job: sample(2, "second.xci"), phase: .Cancelled })
+    s.rows.push(Row { job: sample(3, "third.xci") })
+    retry(mut s, 0)
+    dispatch(mut s, bus, 10)
+    assert count_active(s) == 1
+    assert s.rows[1].retry_pending
+    cancel(mut s, bus, 2)
+    receive(mut s, bus, .Finished { id: 1, phase: .Done, detail: "ok" }, 11)
+    dispatch(mut s, bus, 11)
+    assert count_active(s) == 0
+    assert s.rows[1].phase == .Cancelled
+    assert s.rows[2].phase == .Waiting
+}
+
+test "retry after a finished batch still supports pause and completion" {
+    let bus = Bus.open()
+    defer Bus.release(move bus)
+    let s = State {}
+    s.rows.push(Row { job: sample(1, "retry.xci"), phase: .Error })
+    retry(mut s, 1)
+    dispatch(mut s, bus, 1)
+    assert s.running && s.rows[0].phase == .Running
+    receive(mut s, bus, .Finished { id: 1, phase: .Done, detail: "ok" }, 2)
+    dispatch(mut s, bus, 2)
+    assert !s.running
+}

@@ -7,7 +7,7 @@ pub fn is_first(path: str, dest: str) -> bool {
     let file = base(path)
     if file == "00" || file == "0" {
         let dir = parent(path)
-        return suffix(dir) == dest || suffix(stem(dir)) == dest
+        return suffix(dir) == dest || (suffix(dir) == "parts" && suffix(stem(dir)) == dest)
     }
     (ext == "00" || ext == "0" || ext == "001") && suffix(stem(path)) == dest
 }
@@ -32,17 +32,27 @@ fn candidate(t: Tool, path: str, patch: str) -> Job {
 // Directory traversal runs on the same worker pool as conversions. Each directory
 // entry is checked without following symlinks, including links back to the root.
 pub fn collect(batch: Import, bus: Bus) -> Event needs { std.sys.Fs } {
+    let epoch = batch.epoch
     let pending = batch.paths.clone()
     let visited = Set.new<str>()
     let paths = Vec.new<str>()
     let skipped = 0u64
+    let unreadable = 0u64
+    let first_error = ""
     let ignored = if batch.out.is_empty() { "" } else {
         std.sys.Fs.resolve(batch.out) ?? batch.out.clone()
     }
     while !pending.is_empty() && !bus.requests.is_closed() {
+        if epoch != bus.scan_epoch.load(.Acquire) {
+            return .Loaded { epoch, jobs: [], note: "", unreadable: 0 }
+        }
         let path = pending.pop() ?? break
         let info = std.sys.Fs.lstat(path) catch {
-            std.sys.IoError { .. } => { skipped += 1; continue }
+            std.sys.IoError { .. } => {
+                unreadable += 1
+                if first_error.is_empty() { first_error = path.clone() }
+                continue
+            }
         }
         let full = std.sys.Fs.resolve(path) ?? path.clone()
         if !visited.insert(full.clone()) { continue }
@@ -52,7 +62,11 @@ pub fn collect(batch: Import, bus: Bus) -> Event needs { std.sys.Fs } {
                 continue
             }
             let entries = std.sys.Fs.list(full) catch {
-                std.sys.IoError { .. } => { skipped += 1; continue }
+                std.sys.IoError { .. } => {
+                    unreadable += 1
+                    if first_error.is_empty() { first_error = full.clone() }
+                    continue
+                }
             }
             for e in entries {
                 if e.kind is .Symlink || e.name.starts_with(".nx-batch-") { continue }
@@ -69,14 +83,17 @@ pub fn collect(batch: Import, bus: Bus) -> Event needs { std.sys.Fs } {
     }
     paths.sort()
     let jobs = Vec.new<Job>()
+    if unreadable > 0 && (paths.is_empty() || batch.tool.op is .Pack) {
+        return .Loaded { epoch, jobs: [], note: "无法读取 $unreadable 项  $first_error", unreadable }
+    }
     if batch.tool.op is .Pack {
         if paths.len() < 2 {
-            return .Loaded { jobs: [], note: "请一起选择本体及至少一个更新或 DLC" }
+            return .Loaded { epoch, jobs: [], note: "请一起选择本体及至少一个更新或 DLC", unreadable }
         }
         let first = 0u64
         while first < paths.len() && suffix(paths[first]) != batch.tool.ext { first += 1 }
         if first == paths.len() {
-            return .Loaded { jobs: [], note: "缺少 ${batch.tool.ext} 本体文件" }
+            return .Loaded { epoch, jobs: [], note: "缺少 ${batch.tool.ext} 本体文件", unreadable }
         }
         if first > 0 {
             let chosen = paths[first].clone()
@@ -87,8 +104,10 @@ pub fn collect(batch: Import, bus: Bus) -> Event needs { std.sys.Fs } {
     } else {
         for p in paths { jobs.push(candidate(batch.tool, p, batch.patch)) }
     }
-    let note = if jobs.is_empty() {
+    let note = if unreadable > 0 {
+        "无法读取 $unreadable 项  $first_error"
+    } else if jobs.is_empty() {
         "未找到可读且符合当前操作的文件"
     } else if skipped > 0 { "已跳过 $skipped 项" } else { "" }
-    Event.Loaded { jobs: move jobs, note: move note }
+    Event.Loaded { epoch, jobs: move jobs, note: move note, unreadable }
 }

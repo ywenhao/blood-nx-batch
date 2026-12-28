@@ -69,6 +69,7 @@ fn browse(mut s: State, bus: Bus, folder: bool)
     let paths = pick(folder || accepts_dir(t.op), true, t.title)?
     if paths.is_empty() { return }
     let batch = Import {
+        epoch: bus.scan_epoch.load(.Acquire),
         tool: t.clone(), paths: move paths, patch: move patch, out: s.prefs.out.clone()
     }
     s.scanning += 1
@@ -93,11 +94,18 @@ fn action(mut s: State, move msg: Msg, bus: Bus)
     needs { std.sys.Process, std.sys.Fs, ui.desktop.Host } fails { std.sys.IoError } {
     match move msg {
         .Start => {
-            if count_phase(s, .Waiting) == 0 { s.notice = "请先添加待处理的文件"; return }
+            if s.scanning == 0 && count_phase(s, .Waiting) == 0 {
+                s.notice = "请先添加待处理的文件"
+                return
+            }
             s.running = true
             s.notice = ""
         }
-        .Pause => { s.running = false; s.notice = "暂停派发，已启动的任务会继续" }
+        .Pause => {
+            s.running = false
+            for row in mut s.rows { row.retry_pending = false }
+            s.notice = "暂停派发，已启动的任务会继续"
+        }
         .Tick => s.ticking = false
         .Help => s.level_help = true
         .HideHelp => s.level_help = false

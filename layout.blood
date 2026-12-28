@@ -145,15 +145,17 @@ fn header(s: State, mut v: ui.View<Msg>) {
         })
         v.text("title", "NX Batch", logo)
         spacer(mut v)
-        stepper(mut v, "level", "压缩等级", s.prefs.level, false)
+        stepper(mut v, "level", s.lang.text("Compression level", "压缩等级"), s.prefs.level, false)
         bar(mut v, "divider", fixed(1.0), 23.0, LINE, 0.0)
-        stepper(mut v, "jobs", "并发任务", s.prefs.parallel, true)
+        stepper(mut v, "jobs", s.lang.text("Parallel jobs", "并发任务"), s.prefs.parallel, true)
     }
 }
 
 fn category(s: State, mut v: ui.View<Msg>, col: u64, compact: bool) {
-    let name = if col == 0 { "XCI" } else if col == 1 { "NSP" } else { "工具" }
-    let desc = if col == 0 { "卡带镜像" } else if col == 1 { "安装包" } else { "校验与归档" }
+    let name = if col == 0 { "XCI" } else if col == 1 { "NSP" } else { s.lang.text("Tools", "工具") }
+    let desc = if col == 0 { s.lang.text("Cartridge images", "卡带镜像") }
+        else if col == 1 { s.lang.text("Packages", "安装包") }
+        else { s.lang.text("Checks & archives", "校验与归档") }
     let mark = if col == 0 { Glyph.Card } else if col == 1 { Glyph.Box } else { Glyph.Tools }
     let accent = tone(col)
     let panel = surface(mut v, PANEL, 13.0, LINE)
@@ -196,13 +198,15 @@ fn selection(s: State, mut v: ui.View<Msg>) {
     v.row("selection", ui.Box { gap: 11.0, h: fixed(40.0), align: .Center }) { mut v =>
         label(mut v, "tool", t.title, 14.0, tone(s.selected / 7), true)
         bar(mut v, "divider", fixed(1.0), 16.0, LINE, 0.0)
-        let note = hint(t)
+        let note = hint(t, s.lang)
         let width = v.width() - 495.0
         let text = shorten(mut v, note, 13.0, width)
         label(mut v, "hint", text, 13.0, MUTED, false)
         spacer(mut v)
-        if !accepts_dir(t.op) { button(mut v, "files", "添加文件", .Add, false, .Browse) }
-        button(mut v, "folder", "添加文件夹", .Folder, false, .Directory)
+        if !accepts_dir(t.op) {
+            button(mut v, "files", s.lang.text("Add files", "添加文件"), .Add, false, .Browse)
+        }
+        button(mut v, "folder", s.lang.text("Add folder", "添加文件夹"), .Folder, false, .Directory)
     }
 }
 
@@ -224,11 +228,11 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             queue_view(s, mut v)
             footer(s, mut v)
         }
-        if show { level_tooltip(mut v, pad, gap) }
+        if show { level_tooltip(mut v, pad, gap, s.lang) }
     }
 }
 
-fn level_tooltip(mut v: ui.View<Msg>, pad: f32, gap: f32) {
+fn level_tooltip(mut v: ui.View<Msg>, pad: f32, gap: f32, lang: Language) {
     let left = std.num.max(8.0f32, v.width() - pad - 472.0)
     let origin = ui.Insets { top: gap + 44.0, left, right: 0.0, bottom: 0.0 }
     let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: origin })
@@ -239,19 +243,20 @@ fn level_tooltip(mut v: ui.View<Msg>, pad: f32, gap: f32) {
             blocks_input: false
         })
         v.col("tip", ui.Box { w: fixed(296.0), gap: 9.0, style: tip }.with_pad_all(15.0)) { mut v =>
-            label(mut v, "title", "压缩等级   1–19", 14.0, TEXT, true)
+            label(mut v, "title", lang.text("Compression level   1–19", "压缩等级   1–19"), 14.0, TEXT, true)
             v.row("speed", ui.Box { align: .Center }) { mut v =>
-                label(mut v, "level", "快速  3 级", 13.0, TEXT, true)
+                label(mut v, "level", lang.text("Fast  ·  3", "快速  3 级"), 13.0, TEXT, true)
                 spacer(mut v)
-                label(mut v, "info", "优先缩短压缩时间", 13.0, BODY, false)
+                label(mut v, "info", lang.text("Less time", "优先缩短压缩时间"), 13.0, BODY, false)
             }
             v.row("ratio", ui.Box { align: .Center }) { mut v =>
-                label(mut v, "level", "标准  18 级（默认）", 13.0, MINT, true)
+                label(mut v, "level", lang.text("Standard  ·  18 (default)", "标准  18 级（默认）"), 13.0, MINT, true)
                 spacer(mut v)
-                label(mut v, "info", "优先节省空间", 13.0, BODY, false)
+                label(mut v, "info", lang.text("Smaller files", "优先节省空间"), 13.0, BODY, false)
             }
             bar(mut v, "line", .Fill, 1.0, 0x414b57, 0.0)
-            label(mut v, "note", "等级越高，压缩通常越慢。解压无需设置。", 12.0, BODY, false)
+            let note = lang.text("Higher levels take longer. Compression only.", "等级越高，压缩通常越慢。解压无需设置。")
+            label(mut v, "note", note, 12.0, BODY, false)
         }
     }
 }

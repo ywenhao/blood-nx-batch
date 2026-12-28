@@ -1,7 +1,7 @@
 namespace nxbatch
 
 fn invalid() -> Problem {
-    Problem { text: "文件结构无效或数据不完整" }
+    Problem { en: "Invalid file structure or incomplete data.", zh: "文件结构无效或数据不完整" }
 }
 
 fn write_at(fd: std.os.Fd, offset: u64, data: [u8])
@@ -54,7 +54,7 @@ pub fn patch_file(j: Job, dir: str, bus: Bus)
     let patch = std.sys.Fs.open(j.patch, .Read)?
     defer std.sys.Fs.close_quiet(move patch)
     let size = std.sys.Fs.stat_fd(patch)?.len
-    if size > 67108864 { fail Problem { text: "IPS 补丁超过 64 MiB" } }
+    if size > 67108864 { fail Problem { en: "The IPS patch exceeds 64 MiB.", zh: "IPS 补丁超过 64 MiB" } }
     let data = std.bytes.Bytes.new()
     if std.sys.Fs.read_at(patch, 0, size, mut data)? != size { fail invalid() }
     let path = j.inputs[0]
@@ -65,7 +65,7 @@ pub fn patch_file(j: Job, dir: str, bus: Bus)
     let len = std.sys.Fs.stat_fd(src)?.len
     let m = Meter { id: j.id, total: len }
     let buf = std.bytes.Bytes.with_capacity(4194304)
-    transfer(src, dst, len, mut buf, mut m, bus, "复制中")?
+    transfer(src, dst, len, mut buf, mut m, bus, bus.lang.text("Copying", "复制中"))?
     apply_ips(dst, data.view_of(), bus, j.id)?
     std.sys.Fs.sync(dst, .Ordered)?
 }
@@ -154,11 +154,11 @@ pub fn firmware(j: Job, dir: str, bus: Bus)
                 if std.sys.Fs.read_at(src, e.start + done, n, mut buf)? != n { fail invalid() }
                 std.sys.Fs.write_all(dst, buf.view_of())?
                 done += n
-                advance(mut m, bus, n, "复制更新分区")?
+                advance(mut m, bus, n, bus.lang.text("Extracting", "复制更新分区"))?
             }
             std.sys.Fs.sync(dst, .Ordered)?
         }
         return
     }
-    fail Problem { text: "未找到非空更新分区" }
+    fail Problem { en: "The update partition is missing or empty.", zh: "未找到非空更新分区" }
 }

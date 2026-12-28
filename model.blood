@@ -6,6 +6,13 @@ pub const DEFAULT_LEVEL: u64 = 18
 pub const FAT32_PART: u64 = 4294901760
 
 @derive(Copy, Eq)
+pub enum Language { English, Chinese }
+
+pub fn Language.text(lang: Language, move en: str, move zh: str) -> str {
+    if lang == .Chinese { move zh } else { move en }
+}
+
+@derive(Copy, Eq)
 pub enum Op {
     Compress, Restore, Convert, Split, Join, Pack, Unpack,
     Firmware, Check, Digest, Patch, Nup, Nx, Expand
@@ -20,31 +27,37 @@ pub struct Tool {
     dest: str = ""
 }
 
-pub fn catalog() -> Vec<Tool> {
+pub fn catalog(lang: Language) -> Vec<Tool> {
     [
         Tool { key: "xcz", title: "XCI  →  XCZ", op: .Compress, ext: "xci", dest: "xcz" },
         Tool { key: "unxcz", title: "XCZ  →  XCI", op: .Restore, ext: "xcz", dest: "xci" },
         Tool { key: "xci-nsp", title: "XCI  →  NSP", op: .Convert, ext: "xci", dest: "nsp" },
-        Tool { key: "split-xci", title: "拆分 XCI 分卷", op: .Split, ext: "xci" },
-        Tool { key: "join-xci", title: "合并 XCI 分卷", op: .Join, dest: "xci" },
-        Tool { key: "pack-xci", title: "合入更新与 DLC", op: .Pack, ext: "xci", dest: "xci" },
-        Tool { key: "firmware", title: "提取更新分区", op: .Firmware, ext: "xci" },
+        Tool { key: "split-xci", title: lang.text("Split XCI", "拆分 XCI 分卷"), op: .Split, ext: "xci" },
+        Tool { key: "join-xci", title: lang.text("Join XCI parts", "合并 XCI 分卷"), op: .Join, dest: "xci" },
+        Tool {
+            key: "pack-xci", title: lang.text("Merge updates & DLC", "合入更新与 DLC"),
+            op: .Pack, ext: "xci", dest: "xci"
+        },
+        Tool { key: "firmware", title: lang.text("Extract update files", "提取更新分区"), op: .Firmware, ext: "xci" },
 
         Tool { key: "nsz", title: "NSP  →  NSZ", op: .Compress, ext: "nsp", dest: "nsz" },
         Tool { key: "unnsz", title: "NSZ  →  NSP", op: .Restore, ext: "nsz", dest: "nsp" },
         Tool { key: "nsp-xci", title: "NSP  →  XCI", op: .Convert, ext: "nsp", dest: "xci" },
-        Tool { key: "split-nsp", title: "拆分 NSP 分卷", op: .Split, ext: "nsp" },
-        Tool { key: "join-nsp", title: "合并 NSP 分卷", op: .Join, dest: "nsp" },
-        Tool { key: "pack-nsp", title: "合入更新与 DLC", op: .Pack, ext: "nsp", dest: "nsp" },
-        Tool { key: "unpack", title: "拆解多标题包", op: .Unpack, ext: "nsp" },
+        Tool { key: "split-nsp", title: lang.text("Split NSP", "拆分 NSP 分卷"), op: .Split, ext: "nsp" },
+        Tool { key: "join-nsp", title: lang.text("Join NSP parts", "合并 NSP 分卷"), op: .Join, dest: "nsp" },
+        Tool {
+            key: "pack-nsp", title: lang.text("Merge updates & DLC", "合入更新与 DLC"),
+            op: .Pack, ext: "nsp", dest: "nsp"
+        },
+        Tool { key: "unpack", title: lang.text("Split multi-title NSP", "拆解多标题包"), op: .Unpack, ext: "nsp" },
 
-        Tool { key: "verify", title: "校验容器", op: .Check },
-        Tool { key: "sha256", title: "计算 SHA-256", op: .Digest },
-        Tool { key: "ips", title: "应用 IPS 补丁", op: .Patch },
-        Tool { key: "nup", title: "文件夹  →  NUP", op: .Nup, dest: "nup" },
-        Tool { key: "nx", title: "文件夹  →  NX", op: .Nx, dest: "nx" },
-        Tool { key: "unnup", title: "解包 NUP", op: .Expand, ext: "nup" },
-        Tool { key: "unnx", title: "解包 NX", op: .Expand, ext: "nx" },
+        Tool { key: "verify", title: lang.text("Verify container", "校验容器"), op: .Check },
+        Tool { key: "sha256", title: lang.text("Calculate SHA-256", "计算 SHA-256"), op: .Digest },
+        Tool { key: "ips", title: lang.text("Apply IPS patch", "应用 IPS 补丁"), op: .Patch },
+        Tool { key: "nup", title: lang.text("Folder  →  NUP", "文件夹  →  NUP"), op: .Nup, dest: "nup" },
+        Tool { key: "nx", title: lang.text("Folder  →  NX", "文件夹  →  NX"), op: .Nx, dest: "nx" },
+        Tool { key: "unnup", title: lang.text("Extract NUP", "解包 NUP"), op: .Expand, ext: "nup" },
+        Tool { key: "unnx", title: lang.text("Extract NX", "解包 NX"), op: .Expand, ext: "nx" },
     ]
 }
 
@@ -52,21 +65,21 @@ pub fn accepts_dir(op: Op) -> bool {
     op is .Nup || op is .Nx
 }
 
-pub fn hint(t: Tool) -> str {
+pub fn hint(t: Tool, lang: Language) -> str {
     match t.op {
-        .Split => "拆成适合 FAT32 的编号分卷，原文件保持不变"
-        .Join => "选择首卷 00、.xc0、.ns0、.00 或分卷文件夹"
-        .Pack => "同一批选择的本体、更新和 DLC 将合成一个文件"
-        .Unpack => "将一个多标题包按标题拆成独立文件"
-        .Firmware => "从 XCI 复制更新分区内的原始文件"
-        .Digest => "计算文件指纹，生成同名 .sha256 校验文件"
-        .Patch => "先选择 IPS 补丁，再选择要处理的原文件"
-        .Nup | .Nx => "选择含有 exefs、romfs 或 base 的文件夹"
-        .Check => "检查 NSP、NSZ、XCI、XCZ、NUP 或 NX 容器"
-        .Expand => "解包到独立目录并验证内容"
-        .Compress => "等级越低压缩越快，等级越高通常越省空间"
-        .Restore => "批量解压并验证输出，保留原有压缩包"
-        .Convert => "批量转换容器，保留原文件"
+        .Split => lang.text("Split into numbered parts for FAT32. Keep the original.", "拆成适合 FAT32 的编号分卷，原文件保持不变")
+        .Join => lang.text("Choose part 00, .xc0, .ns0, .00 or its folder.", "选择首卷 00、.xc0、.ns0、.00 或分卷文件夹")
+        .Pack => lang.text("Select the base, updates and DLC together.", "同一批选择的本体、更新和 DLC 将合成一个文件")
+        .Unpack => lang.text("Save each title in a separate file.", "将一个多标题包按标题拆成独立文件")
+        .Firmware => lang.text("Copy files from the XCI update partition.", "从 XCI 复制更新分区内的原始文件")
+        .Digest => lang.text("Save the checksum in a matching .sha256 file.", "计算文件指纹，生成同名 .sha256 校验文件")
+        .Patch => lang.text("Choose an IPS patch, then the files to patch.", "先选择 IPS 补丁，再选择要处理的原文件")
+        .Nup | .Nx => lang.text("Choose a folder containing exefs, romfs or base.", "选择含有 exefs、romfs 或 base 的文件夹")
+        .Check => lang.text("Check NSP, NSZ, XCI, XCZ, NUP or NX files.", "检查 NSP、NSZ、XCI、XCZ、NUP 或 NX 容器")
+        .Expand => lang.text("Extract to a separate folder and verify the contents.", "解包到独立目录并验证内容")
+        .Compress => lang.text("Lower levels are faster. Higher levels save space.", "等级越低压缩越快，等级越高通常越省空间")
+        .Restore => lang.text("Decompress and verify each file. Keep the originals.", "批量解压并验证输出，保留原有压缩包")
+        .Convert => lang.text("Convert files and keep the originals.", "批量转换容器，保留原文件")
     }
 }
 
@@ -109,6 +122,7 @@ pub struct Row {
 }
 
 pub struct State {
+    lang: Language = .English
     prefs: Prefs = Prefs {}
     tools: Vec<Tool> = []
     selected: u64 = 0

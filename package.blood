@@ -4,8 +4,9 @@ Package {
     entry: "nxbatch.main"
     toolchain: "0.0.25"
     ffi: .Some { value: Ffi {
-        symbols: ["nx_publish"]
-        common: Link { c_sources: ["publish.c"] }
+        symbols: ["nx_publish", "nx_chinese_ui"]
+        common: Link { c_sources: ["publish.c", "language.c"] }
+        macos: Link { frameworks: ["CoreFoundation"] }
     } }
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }

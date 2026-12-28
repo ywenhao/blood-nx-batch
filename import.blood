@@ -32,6 +32,7 @@ fn candidate(t: Tool, path: str, patch: str) -> Job {
 // Directory traversal runs on the same worker pool as conversions. Each directory
 // entry is checked without following symlinks, including links back to the root.
 pub fn collect(batch: Import, bus: Bus) -> Event needs { std.sys.Fs } {
+    let lang = bus.lang
     let epoch = batch.epoch
     let pending = batch.paths.clone()
     let visited = Set.new<str>()
@@ -83,17 +84,22 @@ pub fn collect(batch: Import, bus: Bus) -> Event needs { std.sys.Fs } {
     }
     paths.sort()
     let jobs = Vec.new<Job>()
+    let read_error = if unreadable > 0 {
+        lang.text("Unreadable inputs  $unreadable  $first_error", "无法读取 $unreadable 项  $first_error")
+    } else { "" }
     if unreadable > 0 && (paths.is_empty() || batch.tool.op is .Pack) {
-        return .Loaded { epoch, jobs: [], note: "无法读取 $unreadable 项  $first_error", unreadable }
+        return .Loaded { epoch, jobs: [], note: move read_error, unreadable }
     }
     if batch.tool.op is .Pack {
         if paths.len() < 2 {
-            return .Loaded { epoch, jobs: [], note: "请一起选择本体及至少一个更新或 DLC", unreadable }
+            let note = lang.text("Select the base with at least one update or DLC.", "请一起选择本体及至少一个更新或 DLC")
+            return .Loaded { epoch, jobs: [], note: move note, unreadable }
         }
         let first = 0u64
         while first < paths.len() && suffix(paths[first]) != batch.tool.ext { first += 1 }
         if first == paths.len() {
-            return .Loaded { epoch, jobs: [], note: "缺少 ${batch.tool.ext} 本体文件", unreadable }
+            let note = lang.text("Missing the base ${batch.tool.ext} file.", "缺少 ${batch.tool.ext} 本体文件")
+            return .Loaded { epoch, jobs: [], note: move note, unreadable }
         }
         if first > 0 {
             let chosen = paths[first].clone()
@@ -105,9 +111,9 @@ pub fn collect(batch: Import, bus: Bus) -> Event needs { std.sys.Fs } {
         for p in paths { jobs.push(candidate(batch.tool, p, batch.patch)) }
     }
     let note = if unreadable > 0 {
-        "无法读取 $unreadable 项  $first_error"
+        move read_error
     } else if jobs.is_empty() {
-        "未找到可读且符合当前操作的文件"
-    } else if skipped > 0 { "已跳过 $skipped 项" } else { "" }
+        lang.text("No readable files match this tool.", "未找到可读且符合当前操作的文件")
+    } else if skipped > 0 { lang.text("Skipped $skipped", "已跳过 $skipped 项") } else { "" }
     Event.Loaded { epoch, jobs: move jobs, note: move note, unreadable }
 }

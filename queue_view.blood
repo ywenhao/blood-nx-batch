@@ -1,13 +1,13 @@
 namespace nxbatch
 
-fn status(row: Row) -> str {
+fn status(row: Row, lang: Language) -> str {
     match row.phase {
-        .Waiting => "等待中"
+        .Waiting => lang.text("Queued", "等待中")
         .Running => "${row.percent}%"
-        .Stopping => "取消中"
-        .Cancelled => "已取消"
-        .Error => "失败"
-        .Done => "已完成"
+        .Stopping => lang.text("Stopping", "取消中")
+        .Cancelled => lang.text("Canceled", "已取消")
+        .Error => lang.text("Failed", "失败")
+        .Done => lang.text("Done", "已完成")
     }
 }
 
@@ -17,7 +17,7 @@ fn rate(row: Row) -> str {
     "${speed.to_u64()} MiB/s"
 }
 
-fn queue_row(row: Row, mut v: ui.View<Msg>, expanded: bool) {
+fn queue_row(row: Row, mut v: ui.View<Msg>, expanded: bool, lang: Language) {
     let id = row.job.id
     let ink = if row.phase == .Error { RED }
         else if active(row.phase) || row.phase == .Done { MINT } else { MUTED }
@@ -45,15 +45,15 @@ fn queue_row(row: Row, mut v: ui.View<Msg>, expanded: bool) {
                 }
             }
             v.row("status", ui.Box { w: fixed(68.0), justify: .Center }) { mut v =>
-                text_action(mut v, "value", status(row), ink, .Show { id })
+                text_action(mut v, "value", status(row, lang), ink, .Show { id })
             }
             v.row("actions", ui.Box { w: fixed(53.0), justify: .End }) { mut v =>
                 if row.phase == .Done {
-                    text_action(mut v, "open", "定位", BODY, .Reveal { id })
+                    text_action(mut v, "open", lang.text("Show", "定位"), BODY, .Reveal { id })
                 } else if row.phase == .Error || row.phase == .Cancelled {
-                    text_action(mut v, "retry", "重试", BLUE, .Retry { id })
+                    text_action(mut v, "retry", lang.text("Retry", "重试"), BLUE, .Retry { id })
                 } else {
-                    text_action(mut v, "cancel", "取消", MUTED, .Cancel { id })
+                    text_action(mut v, "cancel", lang.text("Cancel", "取消"), MUTED, .Cancel { id })
                 }
             }
         }
@@ -71,33 +71,41 @@ fn queue_row(row: Row, mut v: ui.View<Msg>, expanded: bool) {
 }
 
 fn queue_header(s: State, mut v: ui.View<Msg>) {
+    let lang = s.lang
     let n = s.rows.len()
     let done = count_phase(s, .Done)
     let busy = count_active(s)
     let errors = count_phase(s, .Error)
     v.row("heading", ui.Box { h: fixed(47.0), gap: 10.0, align: .Center }) { mut v =>
-        label(mut v, "title", "任务队列", 15.0, TEXT, true)
+        label(mut v, "title", lang.text("Queue", "任务队列"), 15.0, TEXT, true)
         let count = surface(mut v, HOVER, 6.0, HOVER)
         v.row("count", ui.Box { w: .Hug, style: count }.with_pad_xy(8.0, 2.0)) { mut v =>
             label(mut v, "n", "$n", 12.0, BODY, true)
         }
         if n > 0 {
-            label(mut v, "stats", "完成 $done   运行 $busy   失败 $errors", 12.0, MUTED, false)
+            let stats = lang.text(
+                "Done $done   Running $busy   Failed $errors",
+                "完成 $done   运行 $busy   失败 $errors"
+            )
+            label(mut v, "stats", stats, 12.0, MUTED, false)
         }
         spacer(mut v)
         if n > PAGE_SIZE {
-            text_action(mut v, "prev", "上一页", BODY, .Page { next: false })
+            text_action(mut v, "prev", lang.text("Prev", "上一页"), BODY, .Page { next: false })
             label(mut v, "page", "${s.page + 1}/${(n - 1) / PAGE_SIZE + 1}", 12.0, MUTED, false)
-            text_action(mut v, "next", "下一页", BODY, .Page { next: true })
+            text_action(mut v, "next", lang.text("Next", "下一页"), BODY, .Page { next: true })
         }
         if busy > 0 || s.scanning > 0 || count_phase(s, .Waiting) > 0 {
-            text_action(mut v, "stop", "取消全部", RED, .Cancel { id: 0 })
+            text_action(mut v, "stop", lang.text("Cancel all", "取消全部"), RED, .Cancel { id: 0 })
         }
         if errors > 0 || count_phase(s, .Cancelled) > 0 {
-            text_action(mut v, "again", "重试", BLUE, .Retry { id: 0 })
+            text_action(mut v, "again", lang.text("Retry", "重试"), BLUE, .Retry { id: 0 })
         }
-        if n > 0 { text_action(mut v, "clear", "清理已结束", MUTED, .Clear) }
-        else if s.scanning == 0 { label(mut v, "ready", "尚未添加文件", 12.0, MUTED, false) }
+        if n > 0 {
+            text_action(mut v, "clear", lang.text("Clear finished", "清理已结束"), MUTED, .Clear)
+        } else if s.scanning == 0 {
+            label(mut v, "ready", lang.text("No files added", "尚未添加文件"), 12.0, MUTED, false)
+        }
     }
 }
 
@@ -109,21 +117,28 @@ pub fn queue_view(s: State, mut v: ui.View<Msg>) {
         if s.rows.is_empty() {
             v.col("empty", ui.Box { h: .Fill, gap: 8.0, justify: .Center, align: .Center }) { mut v =>
                 icon(mut v, "tray", .Tray, 35.0, color(0x68798d))
-                let title = if s.scanning > 0 { "正在扫描文件…" } else { "添加文件或文件夹，开始批量处理" }
+                let title = if s.scanning > 0 {
+                    s.lang.text("Scanning files…", "正在扫描文件…")
+                } else {
+                    s.lang.text("Add files or a folder to start a batch", "添加文件或文件夹，开始批量处理")
+                }
                 label(mut v, "hint", title, 14.0, BODY, false)
-                let tip = if s.notice.is_empty() { "可多次选择不同工具，将任务加入同一队列" }
-                    else { s.notice.clone() }
+                let tip = if s.notice.is_empty() {
+                    s.lang.text("You can queue jobs from different tools together.", "可多次选择不同工具，将任务加入同一队列")
+                } else { s.notice.clone() }
                 label(mut v, "sub", tip, 12.0, MUTED, false)
             }
         } else {
             v.scroll("tasks-${s.page}", ui.Box { h: .Fill }) { mut v =>
                 let start = s.page * PAGE_SIZE
                 for i in start..std.num.min(s.rows.len(), start + PAGE_SIZE) {
-                    queue_row(s.rows[i], mut v, s.focus == s.rows[i].job.id)
+                    queue_row(s.rows[i], mut v, s.focus == s.rows[i].job.id, s.lang)
                 }
             }
             if !s.notice.is_empty() || s.scanning > 0 {
-                let message = if s.scanning > 0 { "正在扫描文件…" } else { s.notice.clone() }
+                let message = if s.scanning > 0 {
+                    s.lang.text("Scanning files…", "正在扫描文件…")
+                } else { s.notice.clone() }
                 let width = v.width() - 100.0
                 let text = shorten(mut v, message, 12.0, width)
                 v.row("note", ui.Box { h: fixed(28.0), align: .Center }) { mut v =>
@@ -136,10 +151,12 @@ pub fn queue_view(s: State, mut v: ui.View<Msg>) {
 
 pub fn footer(s: State, mut v: ui.View<Msg>) {
     let width = v.width()
-    let dir = if s.prefs.out.is_empty() { "源文件旁的 NX Batch 文件夹" } else { s.prefs.out.clone() }
+    let dir = if s.prefs.out.is_empty() {
+        s.lang.text("NX Batch folder next to each source file", "源文件旁的 NX Batch 文件夹")
+    } else { s.prefs.out.clone() }
     let path = shorten(mut v, dir, 13.0, width - 470.0)
     v.row("footer", ui.Box { h: fixed(44.0), gap: 12.0, align: .Center }) { mut v =>
-        label(mut v, "title", "输出目录", 13.0, BODY, false)
+        label(mut v, "title", s.lang.text("Output folder", "输出目录"), 13.0, BODY, false)
         let field = click_style(mut v, PANEL, HOVER, LINE, 8.0)
         v.row("path", ui.Box {
             h: fixed(39.0), gap: 10.0, style: field, align: .Center
@@ -148,15 +165,15 @@ pub fn footer(s: State, mut v: ui.View<Msg>) {
             icon(mut v, "folder", .Folder, 17.0, color(MUTED))
             label(mut v, "value", path, 13.0, BODY, false)
             spacer(mut v)
-            label(mut v, "browse", "更改", 13.0, MINT, false)
+            label(mut v, "browse", s.lang.text("Change", "更改"), 13.0, MINT, false)
         }
         if !s.prefs.out.is_empty() {
-            text_action(mut v, "reset", "恢复默认", MUTED, .DefaultOutput)
+            text_action(mut v, "reset", s.lang.text("Reset", "恢复默认"), MUTED, .DefaultOutput)
         }
         if s.running {
-            button(mut v, "pause", "暂停队列", .Pause, true, .Pause)
+            button(mut v, "pause", s.lang.text("Pause queue", "暂停队列"), .Pause, true, .Pause)
         } else {
-            button(mut v, "start", "开始处理", .Play, true, .Start)
+            button(mut v, "start", s.lang.text("Start batch", "开始处理"), .Play, true, .Start)
         }
     }
 }

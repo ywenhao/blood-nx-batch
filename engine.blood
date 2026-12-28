@@ -45,6 +45,22 @@ struct Report {
     last: u64 = 0
 }
 
+fn engine_step(lang: Language, move step: str) -> str {
+    if step.is_empty() { return lang.text("Working", "进行中") }
+    if lang == .English { return step }
+    match step {
+        "Packaging" | "Packing" => "打包中"
+        "Unpacking" | "Extracting" => "解包中"
+        "Verifying" => "校验中"
+        "Compressing" => "压缩中"
+        "Decompressing" => "解压中"
+        "Converting" => "转换中"
+        "Splitting" => "拆分中"
+        "Merging" => "合并中"
+        _ => "进行中"
+    }
+}
+
 fn read_line(mut report: Report, line: [u8], bus: Bus, id: u64) needs { std.sys.Clock } {
     if line.len() == 0 { return }
     let json = std.json.Cursor.new(line)
@@ -53,20 +69,25 @@ fn read_line(mut report: Report, line: [u8], bus: Bus, id: u64) needs { std.sys.
         let now = std.sys.Clock.now()
         if now >= report.last && now - report.last < 100000000 { return }
         report.last = now
-        let step = (json.field("step") ?? json).as_str() ?? "进行中"
+        let step = (json.field("step") ?? json).as_str() ?? ""
         let pct = (json.field("percent") ?? json).as_f64() ?? 0.0
         let done = (json.field("done") ?? json).as_u64() ?? 0
         send_event(bus, .Progress {
-            id, percent: std.num.clamp(pct, 0.0, 100.0).to_u64(), bytes: done, stage: step
+            id, percent: std.num.clamp(pct, 0.0, 100.0).to_u64(),
+            bytes: done, stage: engine_step(bus.lang, move step)
         })
     } else if kind == "complete" {
         let result = (json.field("result") ?? json).as_str() ?? ""
         if result == "ok" { report.complete = true }
-        else { report.error = (json.field("note") ?? json).as_str() ?? "处理工具跳过了该文件" }
+        else {
+            report.error = (json.field("note") ?? json).as_str() ??
+                bus.lang.text("The converter skipped this file.", "处理工具跳过了该文件")
+        }
     } else if kind == "summary" {
         report.success = (json.field("success") ?? json).as_bool() ?? false
     } else if kind == "error" {
-        report.error = (json.field("message") ?? json).as_str() ?? "处理工具报告错误"
+        report.error = (json.field("message") ?? json).as_str() ??
+            bus.lang.text("The converter reported an error.", "处理工具报告错误")
     } else if kind.is_empty() {
         report.error = std.text.from_utf8_lossy(line)
     }
@@ -107,7 +128,10 @@ pub fn external(j: Job, dir: str, bus: Bus)
         own_group: true, reset_sigpipe: true
     }
     let child = std.sys.spawn_io(cmd, options) catch {
-        std.sys.IoError { .. } => fail Problem { text: "无法启动转换程序，请检查安装和执行权限" }
+        std.sys.IoError { .. } => fail Problem {
+            en: "Could not start the converter. Check the installation and permissions.",
+            zh: "无法启动转换程序，请检查安装和执行权限"
+        }
     }
     let report = Report {}
     try {
@@ -121,9 +145,19 @@ pub fn external(j: Job, dir: str, bus: Bus)
     }
     let status = std.sys.IoChild.close_exit(move child)?
     if !(status is .Code { code: 0 }) || !report.success || !report.complete || !report.error.is_empty() {
-        let detail = if report.error.is_empty() { "转换程序未确认处理成功" }
-            else if report.error.contains("prod.keys") { "缺少读取此容器需要的本地密钥，无法处理" }
-            else { report.error.replace("nxpress: ", "").replace("NXPress", "转换程序").replace("nxpress", "转换程序") }
-        fail Problem { text: move detail }
+        if report.error.is_empty() {
+            fail Problem { en: "The converter did not confirm success.", zh: "转换程序未确认处理成功" }
+        }
+        if report.error.contains("prod.keys") {
+            fail Problem {
+                en: "The local keys required to read this container are missing.",
+                zh: "缺少读取此容器需要的本地密钥，无法处理"
+            }
+        }
+        let detail = report.error.replace("nxpress: ", "")
+        fail Problem {
+            en: detail.replace("NXPress", "Converter").replace("nxpress", "converter"),
+            zh: detail.replace("NXPress", "转换程序").replace("nxpress", "转换程序")
+        }
     }
 }

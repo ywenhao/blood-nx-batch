@@ -34,7 +34,7 @@ pub fn execute(j: Job, bus: Bus) -> str
     guard(bus, j.id)?
     if j.tool.op == .Check {
         external(j, "", bus)?
-        return "校验通过  ${j.inputs[0]}"
+        return bus.lang.text("Verified  ${j.inputs[0]}", "校验通过  ${j.inputs[0]}")
     }
     let out = std.sys.Fs.resolve(output_dir(j))?
     if accepts_dir(j.tool.op) {
@@ -43,7 +43,7 @@ pub fn execute(j: Job, bus: Bus) -> str
         let target = if std.os.target() is .Windows { std.text.lower(out) } else { out.clone() }
         let root = if std.os.target() is .Windows { std.text.lower(source) } else { source.clone() }
         if target == root || target.starts_with("$root$sep") {
-            fail Problem { text: "归档的输出目录必须在源文件夹之外" }
+            fail Problem { en: "Choose an output folder outside the source folder.", zh: "归档的输出目录必须在源文件夹之外" }
         }
     }
     let name = expected_name(j)
@@ -67,18 +67,20 @@ pub fn execute(j: Job, bus: Bus) -> str
     }
     guard(bus, j.id)?
     let entries = std.sys.Fs.list(temp)?
-    if entries.is_empty() { fail Problem { text: "处理结束但未生成文件" } }
+    if entries.is_empty() {
+        fail Problem { en: "The job finished without producing any files.", zh: "处理结束但未生成文件" }
+    }
     if !j.tool.dest.is_empty() {
         if entries.len() != 1 || !(entries[0].kind is .File) || suffix(entries[0].name) != j.tool.dest {
-            fail Problem { text: "生成的文件与请求的格式不符" }
+            fail Problem { en: "The output does not match the requested format.", zh: "生成的文件与请求的格式不符" }
         }
         if std.sys.Fs.stat(join(temp, entries[0].name))?.len == 0 {
-            fail Problem { text: "转换程序生成了空文件" }
+            fail Problem { en: "The converter produced an empty file.", zh: "转换程序生成了空文件" }
         }
     }
     for e in entries {
         if !(e.kind is .Dir) && !(e.kind is .File) {
-            fail Problem { text: "工具生成了不支持的文件类型" }
+            fail Problem { en: "The tool produced an unsupported file type.", zh: "工具生成了不支持的文件类型" }
         }
     }
     if entries.len() > 1 || j.tool.op == .Unpack {
@@ -98,10 +100,12 @@ pub fn process(j: Job, bus: Bus) -> Event needs { std.sys.Fs, std.sys.Process, s
         let path = execute(j, bus)?
         Event.Finished { id, phase: .Done, detail: move path }
     } catch {
-        Halt {} => Event.Finished { id, phase: .Cancelled, detail: "已取消" }
-        Problem { text } => Event.Finished { id, phase: .Error, detail: move text }
+        Halt {} => Event.Finished { id, phase: .Cancelled, detail: bus.lang.text("Canceled", "已取消") }
+        Problem { en, zh } => Event.Finished {
+            id, phase: .Error, detail: bus.lang.text(move en, move zh)
+        }
         std.sys.IoError { kind, path } => {
-            let detail = io_detail(std.sys.IoError { kind, path })
+            let detail = io_detail(std.sys.IoError { kind, path }, bus.lang)
             Event.Finished { id, phase: .Error, detail: move detail }
         }
     }

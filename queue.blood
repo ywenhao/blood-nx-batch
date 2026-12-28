@@ -20,14 +20,16 @@ pub enum Event {
 }
 
 pub struct Bus {
+    lang: Language
     requests: std.sync.Channel<Request>
     events: std.sync.Channel<Event>
     cancelled: std.sync.Mutex<Set<u64>>
     scan_epoch: std.sync.Atomic<u64>
 }
 
-pub fn Bus.open() -> Bus {
+pub fn Bus.open(lang: Language) -> Bus {
     Bus {
+        lang,
         requests: std.sync.Channel.new<Request>(0)
         events: std.sync.Channel.new<Event>(0)
         cancelled: std.sync.Mutex.new(Set.new<u64>())
@@ -36,7 +38,7 @@ pub fn Bus.open() -> Bus {
 }
 
 pub fn Bus.release(move bus: Bus) {
-    let Bus { requests, events, cancelled, scan_epoch } = move bus
+    let Bus { requests, events, cancelled, scan_epoch, .. } = move bus
     std.sync.Channel.release(move requests)
     std.sync.Channel.release(move events)
     let _ = std.sync.Mutex.into_inner(move cancelled)
@@ -81,14 +83,16 @@ pub fn dispatch(mut s: State, bus: Bus, now: u64) {
         row.job.out = s.prefs.out.clone()
         row.started = now
         row.elapsed = 0
-        row.stage = "进行中"
+        row.stage = s.lang.text("Working", "进行中")
         row.phase = .Running
         let _ = bus.requests.send(Request.Run { job: row.job.clone() })
         busy += 1
     }
     if s.running && busy == 0 && s.scanning == 0 {
         s.running = false
-        s.notice = "已完成 ${count_phase(s, .Done)} 项，失败 ${count_phase(s, .Error)} 项"
+        let done = count_phase(s, .Done)
+        let failed = count_phase(s, .Error)
+        s.notice = s.lang.text("Done $done   Failed $failed", "已完成 $done 项，失败 $failed 项")
     }
 }
 
@@ -96,7 +100,7 @@ pub fn cancel(mut s: State, bus: Bus, id: u64) {
     if id == 0 {
         s.running = false
         let _ = bus.scan_epoch.fetch_add(1, .AcqRel)
-        s.notice = "已取消队列"
+        s.notice = s.lang.text("Queue canceled.", "已取消队列")
     }
     for row in mut s.rows {
         if id != 0 && row.job.id != id { continue }
@@ -142,7 +146,7 @@ pub fn enqueue(mut s: State, move jobs: Vec<Job>, note: str) {
         s.rows.push(Row { job: job.clone() })
         added += 1
     }
-    s.notice = "新增 $added 项  $note"
+    s.notice = s.lang.text("Added $added  $note", "新增 $added 项  $note")
     if added > 0 { s.page = (s.rows.len() - 1) / PAGE_SIZE }
 }
 

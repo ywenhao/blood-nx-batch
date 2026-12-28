@@ -1,8 +1,11 @@
 namespace nxbatch
 
-pub fn usage(tools: Vec<Tool>) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("nx-batch --run TOOL [--jobs 1..10] [--out DIR] [--level 1..19] [--ips FILE] FILE...")
-    for t in tools { std.sys.Stdio.eprintln("  ${t.key}    ${t.title}") }
+fn usage(s: State) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s.lang.text(
+        "nx-batch --run TOOL [--jobs 1..10] [--out DIR] [--level 1..19] [--ips FILE] [--part-size BYTES] FILE...",
+        "nx-batch --run 工具 [--jobs 1..10] [--out 目录] [--level 1..19] [--ips 文件] [--part-size 字节数] 文件..."
+    ))
+    for t in s.tools { std.sys.Stdio.eprintln("  ${t.key}    ${t.title}") }
 }
 
 fn invalid_option(message: str) -> u8 needs { std.sys.Stdio } {
@@ -13,12 +16,14 @@ fn invalid_option(message: str) -> u8 needs { std.sys.Stdio } {
 pub fn cli(mut s: State, bus: Bus, args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     if args[0] != "--run" || args.len() < 3 {
-        usage(s.tools)
+        usage(s)
         return if args[0] == "--help" { 0u8 } else { 2u8 }
     }
     let selection = 0u64
     while selection < s.tools.len() && s.tools[selection].key != args[1] { selection += 1 }
-    if selection == s.tools.len() { return invalid_option("未知工具  ${args[1]}") }
+    if selection == s.tools.len() {
+        return invalid_option(s.lang.text("Unknown tool  ${args[1]}", "未知工具  ${args[1]}"))
+    }
     let paths = Vec.new<str>()
     let patch = ""
     let part = FAT32_PART
@@ -33,7 +38,7 @@ pub fn cli(mut s: State, bus: Bus, args: Vec<str>) -> u8
             continue
         }
         if arg == "--" { options = false; continue }
-        if i >= args.len() { return invalid_option("缺少参数  $arg") }
+        if i >= args.len() { return invalid_option(s.lang.text("Missing value for $arg", "缺少参数  $arg")) }
         let value = args[i]
         i += 1
         if arg == "--jobs" { s.prefs.parallel = std.num.parse_u64(value) ?? 0 }
@@ -41,12 +46,15 @@ pub fn cli(mut s: State, bus: Bus, args: Vec<str>) -> u8
         else if arg == "--level" { s.prefs.level = std.num.parse_u64(value) ?? 0 }
         else if arg == "--ips" { patch = std.sys.Fs.resolve(value) ?? value.clone() }
         else if arg == "--part-size" { part = std.num.parse_u64(value) ?? 0 }
-        else { return invalid_option("未知参数  $arg") }
+        else { return invalid_option(s.lang.text("Unknown option  $arg", "未知参数  $arg")) }
     }
     if s.prefs.parallel == 0 || s.prefs.parallel > MAX_JOBS || s.prefs.level == 0 ||
         s.prefs.level > MAX_LEVEL || part == 0 || part > FAT32_PART || paths.is_empty() ||
         (patch.is_empty() && s.tools[selection].op == .Patch) {
-        return invalid_option("请检查文件、并发数、压缩等级或分卷大小")
+        return invalid_option(s.lang.text(
+            "Check the inputs, job count, compression level and part size.",
+            "请检查文件、并发数、压缩等级或分卷大小"
+        ))
     }
     let batch = Import {
         tool: s.tools[selection].clone(), paths: move paths, patch: move patch, out: s.prefs.out.clone()

@@ -1,7 +1,40 @@
 namespace nxbatch
 
 fn sample(id: u64, name: str) -> Job {
-    Job { id, tool: catalog()[0].clone(), inputs: [name.clone()] }
+    Job { id, tool: catalog(.English)[0].clone(), inputs: [name.clone()] }
+}
+
+test "translations preserve tool keys, file filters and actions" {
+    let en = catalog(.English)
+    let zh = catalog(.Chinese)
+    assert en.len() == zh.len()
+    for i in 0..en.len() {
+        assert en[i].key == zh[i].key
+        assert en[i].op == zh[i].op
+        assert en[i].ext == zh[i].ext && en[i].dest == zh[i].dest
+        assert hint(en[i], .English) != hint(zh[i], .Chinese)
+    }
+    assert en[3].title == "Split XCI" && zh[3].title == "拆分 XCI 分卷"
+}
+
+test "queue notices and progress use the selected language" {
+    for lang in [Language.English, Language.Chinese] {
+        let s = State { lang }
+        let bus = Bus.open(lang)
+        defer Bus.release(move bus)
+        enqueue(mut s, [sample(0, "test.xci")], "")
+        cancel(mut s, bus, 0)
+        let step = engine_step(lang, "Verifying")
+        if lang == .English {
+            assert s.notice == "Queue canceled."
+            assert status(s.rows[0], lang) == "Canceled"
+            assert step == "Verifying"
+        } else {
+            assert s.notice == "已取消队列"
+            assert status(s.rows[0], lang) == "已取消"
+            assert step == "校验中"
+        }
+    }
 }
 
 test "three concurrent tasks by default with independent thread budgets" {
@@ -12,7 +45,7 @@ test "three concurrent tasks by default with independent thread budgets" {
     assert threads_for(20, 3) == 6
     assert threads_for(1, 10) == 1
     let s = State { running: true, cpu: 20 }
-    let bus = Bus.open()
+    let bus = Bus.open(.English)
     defer Bus.release(move bus)
     for i in 1..=6 {
         s.rows.push(Row { job: sample(i, "$i.xci") })
@@ -33,7 +66,7 @@ test "three concurrent tasks by default with independent thread budgets" {
 }
 
 test "deduplication, cancellation, progress, and retry" {
-    let bus = Bus.open()
+    let bus = Bus.open(.English)
     defer Bus.release(move bus)
     let s = State { running: true }
     enqueue(mut s, [sample(0, "a.xci"), sample(0, "a.xci"), sample(0, "b.xci")], "")
@@ -55,7 +88,7 @@ test "deduplication, cancellation, progress, and retry" {
 }
 
 test "cancel all stops dispatch and leaves completed outputs untouched" {
-    let bus = Bus.open()
+    let bus = Bus.open(.English)
     defer Bus.release(move bus)
     let s = State { running: true }
     for i in 1..=7 { s.rows.push(Row { job: sample(i, "$i.xci") }) }
@@ -95,7 +128,7 @@ test "GUI settings are durable, clamped, and tolerant of unreadable preferences"
 }
 
 test "file name mapping and compatible input filters" {
-    let tools = catalog()
+    let tools = catalog(.English)
     let ids = Set.new<str>()
     for t in tools { assert ids.insert(t.key.clone()) }
     assert tools.len() == 21
@@ -116,7 +149,7 @@ test "compression levels and thread caps are never forwarded for decompression" 
     assert cmd.args.contains("-t") && cmd.args.contains("6")
     assert cmd.args.contains("A & B.xci")
     assert !cmd.args.contains("--overwrite")
-    j.tool = catalog()[1].clone()
+    j.tool = catalog(.English)[1].clone()
     let restore = command(j, "out")
     assert restore.args.contains("-D")
     assert !restore.args.contains("-l")
@@ -124,7 +157,7 @@ test "compression levels and thread caps are never forwarded for decompression" 
 }
 
 test "closed request channel cancels pending work" {
-    let bus = Bus.open()
+    let bus = Bus.open(.English)
     defer Bus.release(move bus)
     bus.requests.close()
     assert stopped(bus, 3)
@@ -132,13 +165,13 @@ test "closed request channel cancels pending work" {
 
 test "cancel all discards in-flight import results" {
     provide { std.sys.Host } {
-        let bus = Bus.open()
+        let bus = Bus.open(.English)
         defer Bus.release(move bus)
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = tmp.join("delayed.xci")?
         std.sys.write_text(path, "data")?
-        let batch = Import { tool: catalog()[0].clone(), paths: [path.clone()] }
+        let batch = Import { tool: catalog(.English)[0].clone(), paths: [path.clone()] }
         let s = State { scanning: 1 }
         let delayed = collect(batch, bus)
         cancel(mut s, bus, 0)
@@ -149,7 +182,7 @@ test "cancel all discards in-flight import results" {
 }
 
 test "retrying one file does not resume the rest of a paused queue" {
-    let bus = Bus.open()
+    let bus = Bus.open(.English)
     defer Bus.release(move bus)
     let s = State {}
     s.rows.push(Row { job: sample(1, "scheduled.xci") })
@@ -164,7 +197,7 @@ test "retrying one file does not resume the rest of a paused queue" {
 }
 
 test "cancelling a scan does not discard the next import" {
-    let bus = Bus.open()
+    let bus = Bus.open(.English)
     defer Bus.release(move bus)
     let s = State { scanning: 1 }
     let old = bus.scan_epoch.load(.Acquire)
@@ -185,7 +218,7 @@ test "cancelling a scan does not discard the next import" {
 }
 
 test "queued retries obey the limit and can be cancelled while waiting" {
-    let bus = Bus.open()
+    let bus = Bus.open(.English)
     defer Bus.release(move bus)
     let s = State { prefs: Prefs { parallel: 1 } }
     s.rows.push(Row { job: sample(1, "first.xci"), phase: .Error })
@@ -204,7 +237,7 @@ test "queued retries obey the limit and can be cancelled while waiting" {
 }
 
 test "retry after a finished batch still supports pause and completion" {
-    let bus = Bus.open()
+    let bus = Bus.open(.English)
     defer Bus.release(move bus)
     let s = State {}
     s.rows.push(Row { job: sample(1, "retry.xci"), phase: .Error })

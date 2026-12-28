@@ -25,6 +25,46 @@ def run(*args, expected=0, env=None):
     return proc.stdout
 
 
+def localization(root):
+    # Windows and macOS read native UI preferences, independent of the shell.
+    if not sys.platform.startswith("linux"):
+        return
+    env = os.environ.copy()
+    for name in ("LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"):
+        env.pop(name, None)
+    cases = [
+        ({}, False),
+        ({"LANG": "zh_CN.UTF-8"}, True),
+        ({"LANG": "ZH-Hant-TW"}, True),
+        ({"LANG": "zh_HK", "LC_MESSAGES": "de_DE.UTF-8"}, False),
+        ({"LC_ALL": "zh_SG", "LC_MESSAGES": "en_US"}, True),
+        ({"LANGUAGE": "fr:zh_CN", "LANG": "zh_CN.UTF-8"}, False),
+        ({"LANGUAGE": "zh-Hans:en", "LANG": "en_US.UTF-8"}, True),
+        ({"LC_ALL": "C", "LANGUAGE": "zh_CN"}, False),
+        ({"LANGUAGE": "", "LC_MESSAGES": "", "LANG": "zh"}, True),
+        ({"LANG": "en_CN"}, False),
+        ({"LANG": "zho"}, False),
+    ]
+    for settings, chinese in cases:
+        help_text = subprocess.check_output(
+            [str(APP), "--help"], env=env | settings, stderr=subprocess.STDOUT, timeout=15
+        ).decode("utf-8")
+        assert ("拆分 XCI 分卷" in help_text) == chinese, settings
+        assert ("Split XCI" in help_text) != chinese, settings
+
+    source = root / "empty.nsp"
+    source.touch()
+    for locale, message in [
+        ("zh_TW.UTF-8", "文件为空"),
+        ("ja_JP.UTF-8", "The file is empty"),
+    ]:
+        log = run(
+            "split-nsp", "--out", root / "empty-parts", source,
+            expected=1, env=env | {"LANG": locale},
+        )
+        assert message.encode() in log, log
+
+
 def hfs(name, content):
     names = name.encode() + b"\0"
     header = struct.pack("<4sIII", b"HFS0", 1, len(names), 0)
@@ -187,6 +227,7 @@ def engine(root):
 
 with TemporaryDirectory(prefix="nx-batch-") as directory:
     root = Path(directory)
+    localization(root)
     formats(root)
     collisions(root)
     partial_inputs(root)

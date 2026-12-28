@@ -1,50 +1,63 @@
 # NX Batch
 
-用 Blood 0.0.25 和 `pkg/ui` 编写的本地批处理工具。支持 Windows x64、macOS 15 及以上的 Apple Silicon 设备和 Linux。Blood 的 Windows 支持仍处于实验阶段。
+**English** · [简体中文](README.zh-CN.md)
 
-![三栏工具和批量队列](docs/window.png)
+NX Batch is a desktop app for converting, compressing, splitting and verifying XCI and NSP files in batches. Queue several operations in one window and keep your source files intact. It runs on Linux, macOS 15 or later on Apple silicon, and Windows x64. Blood's Windows support is experimental.
 
-## 使用
+At startup, the app and command line use **Simplified Chinese** when the system's primary display language is Chinese, including Traditional Chinese locales. All other languages, including unknown locales, use **English**. Restart the app after changing the system language. Tool IDs, command-line options, filenames and saved preferences stay the same.
 
-1. 在 [Releases](https://github.com/ywenhao/nx-batch/releases/latest) 下载对应系统的便携包，解压后保留整个目录。Linux 运行 `nx-batch`，Windows 运行 `nx-batch.exe`，macOS 打开 `NX Batch.app`。macOS 包采用本机签名，未做 Apple 公证。Linux 转换容器需要 WebKitGTK 4.1，选择文件需要 KDialog 或 Zenity。
-2. 在 XCI、NSP 或工具栏里选择操作，点击 **添加文件** 多选，或用 **添加文件夹** 递归扫描。可以切换工具继续添加，已入队的任务保留原有操作。
-3. 选择输出目录和并发数，点击 **开始处理**。默认把结果放进源文件旁的 `NX Batch` 文件夹。每项任务在启动时读取当时的输出目录、压缩等级和线程预算。
-4. 点文件名或状态查看详情，完成后点 **定位** 打开输出位置。暂停队列会停止派发新任务。取消会中断选定的任务，取消和失败的任务均可重试。
+![NX Batch with the XCI, NSP and Tools panels above the queue](docs/window-en.png)
 
-![四个生成的样例文件，三个运行，一个等待](docs/queue.png)
+## Quick start
 
-原文件始终保留。转换先写到输出目录内独立的临时文件夹，成功后再用系统提供的独占重命名发布结果。同名冲突会报错。正常取消和失败会清理临时目录。断电或强制结束进程可能留下 `.nx-batch-*` 目录。
+For a bilingual build, download the package for your platform from the latest successful [GitHub Actions run on `main`](https://github.com/ywenhao/nx-batch/actions/workflows/native.yml). Published builds are also available under [Releases](https://github.com/ywenhao/nx-batch/releases/latest). The v0.1.0 release is Chinese-only.
 
-## 压缩与并发
+Extract the package and keep the entire folder together.
 
-| 设置 | 范围 | 默认值 | 选择建议 |
+| Platform | Launch | Requirements |
+| --- | --- | --- |
+| Linux x64 | `nx-batch` | Vulkan, WebKitGTK 4.1 for conversions, and KDialog or Zenity for file selection |
+| macOS 15+ on Apple silicon | `NX Batch.app` | The app is ad hoc signed and has no Apple notarization. |
+| Windows x64 | `nx-batch.exe` | Keep the bundled converter next to the executable. |
+
+1. Choose an operation under **XCI**, **NSP** or **Tools**. Use **Add files** for multiple files or **Add folder** to scan a directory recursively. You can switch tools and add more jobs. Each queued job keeps its original operation.
+2. Choose the **Output folder** and **Parallel jobs**, then click **Start batch**. By default, each result goes in an `NX Batch` folder next to its source. Jobs use the output folder, compression level and thread budget in effect when they start.
+3. Click a filename or status to see details. Click **Show** to locate the result. **Pause queue** lets active jobs finish and holds the rest. You can cancel individual jobs or the whole queue, then retry failed or canceled jobs.
+
+![Three sample files running in parallel and a fourth waiting in the queue](docs/queue-en.png)
+
+NX Batch writes each job to a temporary directory inside the output folder. After the job succeeds, an exclusive rename places the result in its final location. If a file with the same name exists, the job fails and preserves that file. Failed or canceled jobs clean up their temporary data. A power loss or forced exit may leave `.nx-batch-*` directories behind.
+
+## Compression and parallel jobs
+
+| Setting | Range | Default | When to change it |
 | --- | --- | --- | --- |
-| 压缩等级 | 1–19 | **18** | 标准 18 级通常更省空间。想缩短等待时间可调到 3 级。解压不传等级。 |
-| 并发任务 | 1–10 | **3** | 单块机械硬盘建议从 1 开始。SSD 可按 CPU、内存和实际吞吐调整。 |
+| Compression level | 1–19 | **18** | Standard (18) generally saves more space. Use Fast (3) for shorter compression times. Decompression ignores this setting. |
+| Parallel jobs | 1–10 | **3** | Try 1 on a single hard disk. On an SSD, adjust based on CPU load, memory and throughput. |
 
-![鼠标移到压缩等级旁的问号即可查看说明](docs/level-help.png)
+![Hover over the question mark to compare Fast and Standard compression](docs/level-help-en.png)
 
-压缩等级是全局设置，适用于压缩和创建归档。调整并发数时不会中断正在运行的任务。每个新压缩任务会按可用处理器数和并发上限分配线程预算。界面设置保存在系统配置目录下的 `nx-batch/settings.json`，命令行独立使用默认值。
+The compression level applies to compression and archive creation. Changing the parallel job limit leaves running jobs alone. Each new compression job gets a thread budget based on the processor count and job limit. The desktop app stores preferences in `nx-batch/settings.json` under the system configuration directory. The command line uses independent defaults.
 
-[nsz 的参数说明](https://github.com/nicoboss/nsz/blob/9223a3ad2d1a2c9cd5501ad45c5f49f78f8cec6b/nsz/ParseArguments.py#L9-L37) 和 [rom-converto 的 Switch 文档](https://github.com/DevYukine/rom-converto/blob/b0a14ba06d71d7274dbb22702ebb7d23b869c388/docs/consoles/switch.md) 都把 NSP/XCI 压缩默认等级设为 18。这里使用的 [转换工具会把高于 19 的等级限制到 19](https://github.com/DeLFuS77/NXPress/blob/1.7.45/internal/jobs/options.go#L596-L599)，因而界面和命令行只接受 1–19。[快速预设为 3 级](https://github.com/DeLFuS77/NXPress/blob/1.7.45/frontend/js/09-options.js#L94-L99)。
+Both [nsz](https://github.com/nicoboss/nsz/blob/9223a3ad2d1a2c9cd5501ad45c5f49f78f8cec6b/nsz/ParseArguments.py#L9-L37) and [rom-converto](https://github.com/DevYukine/rom-converto/blob/b0a14ba06d71d7274dbb22702ebb7d23b869c388/docs/consoles/switch.md) default to level 18 for NSP/XCI compression. The bundled converter [caps the level at 19](https://github.com/DeLFuS77/NXPress/blob/1.7.45/internal/jobs/options.go#L596-L599) and uses [level 3 for its fast preset](https://github.com/DeLFuS77/NXPress/blob/1.7.45/frontend/js/09-options.js#L94-L99).
 
-安装器能否读取压缩包还取决于格式和压缩模式。无损压缩也无法保证每个工具重建的容器头、填充和附属内容逐字节一致。请保留原始备份，并仅处理有权使用的数据。
+Installer support depends on the format and compression mode. Even with lossless compression, tools may reconstruct headers, padding or extra content differently. Keep backups and only process data you have permission to use.
 
-## 操作
+## Operations
 
-| 工具 | 行为 |
+| Tool | What it does |
 | --- | --- |
-| XCI / NSP | XCI ↔ XCZ、NSP ↔ NSZ、XCI ↔ NSP。格式转换和压缩由独立的 NXPress 命令行程序完成。 |
-| FAT32 分卷 | 流式拆成最大 4,294,901,760 字节的编号文件，保存到 `原文件名.parts` 文件夹，包含卷数和长度清单。合并时选择文件夹或首卷，也支持常用的 `.xc0`、`.ns0`、`.xci.00`、`.nsp.00`。外部分卷若没有清单，无法检测缺失的最后一卷。 |
-| 合入更新与 DLC | 同一次选择的本体、更新和 DLC 合成一个容器。每款游戏单独添加一次，可排队处理多组。 |
-| 提取更新分区 | 按 HFS0 结构读取 XCI 更新分区并复制原始文件。 |
-| 其他工具 | 拆解多标题 NSP、校验容器、生成 SHA-256 文件、在副本上应用标准 IPS 补丁、创建和解包 NUP / NX。打包时选择一个带有程序目录结构的文件夹，输出位置必须在该文件夹之外。 |
+| XCI / NSP | Convert XCI ↔ XCZ, NSP ↔ NSZ or XCI ↔ NSP. |
+| Split and join | Stream numbered parts of up to 4,294,901,760 bytes for FAT32. The `<filename>.parts` folder includes a manifest with the part count and sizes. To join, select the folder or first part. Common external suffixes include `.xc0`, `.ns0`, `.xci.00` and `.nsp.00`. Without a manifest, a missing last part may go undetected. |
+| Merge updates & DLC | Select the base, updates and DLC together to produce one container. Add each title separately to queue multiple groups. |
+| Extract update files | Read the XCI update partition as HFS0 and copy its original files. |
+| Other tools | Split multi-title NSPs, verify containers, generate SHA-256 files, apply standard IPS patches to copies, and create or extract NUP and NX archives. To create an archive, choose a folder with the expected application structure and an output location outside it. |
 
-分卷、合并分卷、SHA-256、IPS 和读取更新分区由 Blood 直接实现。其余容器处理调用独立的 [NXPress 1.7.45](https://github.com/DeLFuS77/NXPress/releases/tag/1.7.45)。程序依次使用环境变量 `NX_BATCH_ENGINE`、与主程序同目录的转换程序和系统 PATH。便携包已包含相应平台的转换程序和[第三方声明](docs/NOTICE.md)。仓库和便携包都不提供游戏、固件或密钥。受保护容器需要满足上游工具的本地读取条件。
+NX Batch implements splitting, joining, SHA-256, IPS patching and update partition extraction directly in Blood. Other operations use the standalone [NXPress 1.7.45](https://github.com/DeLFuS77/NXPress/releases/tag/1.7.45) command-line converter. The app checks `NX_BATCH_ENGINE` first, then the executable directory, then the system `PATH`. Portable packages include the converter and [third-party notices](docs/NOTICE.md). The repository and packages contain no games, firmware or keys. Protected containers require the local prerequisites of the upstream tool.
 
-本项目专注于文件处理。没有磁盘格式化、eMMC 存档导出、NRO 转发器生成或绕过系统版本检查的功能。
+The app is limited to file operations. Disk formatting, eMMC save export, NRO forwarder creation and bypassing system version checks are outside its scope.
 
-## 命令行
+## Command line
 
 ```sh
 nx-batch --help
@@ -55,15 +68,23 @@ nx-batch --run nsz --level 18 --jobs 3 --out ./compressed ./source
 nx-batch --run ips --ips ./change.ips --out ./patched ./sample.bin
 ```
 
-退出码 0 表示所有任务成功，1 表示存在处理错误或部分输入无法读取，2 表示参数无效或无匹配输入。命令行接受多条输入路径，`--part-size` 可指定分卷字节数。合入更新与 DLC 时，若有输入无法读取，整组将停止，避免生成缺少内容的包。
+Pass multiple input paths to one command. Use `--part-size` to specify the number of bytes per part. When merging updates and DLC, an unreadable input stops the whole group to avoid producing an incomplete container.
 
-## 构建和测试
+| Exit code | Meaning |
+| --- | --- |
+| `0` | All jobs succeeded. |
+| `1` | A job failed or some inputs could not be read. |
+| `2` | Invalid arguments or no matching inputs. |
 
-安装 [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) 及 [pkg/ui 所需的原生依赖](https://github.com/anomalyco/blood/blob/v0.0.25/pkg/ui/README.md#add-it-to-a-project)。Python 3.10 及以上用于打包和端到端测试，运行应用无需 Python。
+## Build and test
 
-- Linux 需要 Clang 19+、Wayland、XCB、xkbcommon、FreeType、HarfBuzz、Fontconfig 的开发文件，以及 wgpu-native v29 和 Vulkan 驱动。建议安装 Noto Sans CJK SC。文件对话框使用 KDialog 或 Zenity。容器转换需要 WebKitGTK 4.1，例如 Ubuntu 的 libwebkit2gtk-4.1-0 或 Fedora 的 webkit2gtk4.1。打包需要 `patchelf`。
-- macOS 需要 Xcode Command Line Tools 16.3 或更新版本。
-- Windows x64 使用 Linux 交叉编译。Blood 0.0.25 在原生 Windows 构建时会遇到 [ui.desktop 的上游问题](https://github.com/anomalyco/blood/issues/214)。在 x86-64 Linux 安装 Blood，执行 `blood pkg fetch` 和 `bash scripts/windows-cross.sh`。脚本校验 LLVM-MinGW 的 SHA-256，编译 Blood 导出的 Windows IR 和原生 C 源码。将 `build/nx-batch.exe` 放入 Windows 检出目录的同名位置，执行 `python scripts/package.py` 和 `python tests/roundtrip.py dist/nx-batch-windows-x86_64/nx-batch.exe --engine`。
+Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and the [native dependencies for `pkg/ui`](https://github.com/anomalyco/blood/blob/v0.0.25/pkg/ui/README.md#add-it-to-a-project). Packaging and end-to-end tests use Python 3.10 or later. The packaged app runs without Python.
+
+- **Linux** requires Clang 19+, the development files for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig, plus wgpu-native v29 and a Vulkan driver. Install KDialog or Zenity for file selection and WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on Ubuntu or `webkit2gtk4.1` on Fedora) for conversions. Packaging uses `patchelf`. Noto Sans CJK SC is recommended for Chinese text.
+- **macOS** requires Xcode Command Line Tools 16.3 or later.
+- **Windows x64** uses a Linux cross-build due to an [upstream `ui.desktop` issue](https://github.com/anomalyco/blood/issues/214) in Blood 0.0.25. On x86-64 Linux, run `blood pkg fetch` and `bash scripts/windows-cross.sh`. The script verifies LLVM-MinGW by SHA-256 and compiles the Windows IR and native C sources. Copy `build/nx-batch.exe` to the same path in a Windows checkout. Run `python scripts/package.py` and `python tests/roundtrip.py dist/nx-batch-windows-x86_64/nx-batch.exe --engine` there.
+
+For Linux or macOS, run the following from the repository root.
 
 ```sh
 blood pkg fetch
@@ -76,4 +97,4 @@ python3 tests/roundtrip.py build/nx-batch
 python3 scripts/package.py
 ```
 
-打包脚本从官方发布页下载固定版本的运行时依赖并校验 SHA-256，在 `dist/` 下生成便携目录和压缩包。用 `python3 tests/roundtrip.py <便携包内的主程序路径> --engine` 可同时测试 NUP 打包、校验及解包。所有测试均使用临时生成的输入。三端自动构建步骤见 [native.yml](.github/workflows/native.yml)。
+The packaging script downloads pinned dependencies from their official releases, verifies SHA-256 digests and writes a portable folder and archive to `dist/`. To test NUP creation, verification and extraction, run `python3 tests/roundtrip.py <path-to-packaged-executable> --engine`. Tests generate disposable inputs. See [native.yml](.github/workflows/native.yml) for all three platform builds.

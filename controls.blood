@@ -12,7 +12,7 @@ pub enum Msg {
     Page { next: bool }
 }
 
-priv fn linux_pick(folder: bool, many: bool, title: str) -> Vec<str>
+priv fn linux_pick(folder: bool, many: bool, title: str, lang: Language) -> Vec<str>
     needs { std.sys.Process } fails { std.sys.IoError } {
     for program in ["kdialog", "zenity"] {
         let cmd = std.sys.command(program)
@@ -42,17 +42,19 @@ priv fn linux_pick(folder: bool, many: bool, title: str) -> Vec<str>
         }
         return paths
     }
-    fail std.sys.io(.NotFound, "请安装 KDialog 或 Zenity")
+    fail std.sys.io(.NotFound, lang.text("Install KDialog or Zenity to choose files.", "请安装 KDialog 或 Zenity"))
 }
 
-priv fn pick(folder: bool, many: bool, title: str) -> Vec<str>
+priv fn pick(folder: bool, many: bool, title: str, lang: Language) -> Vec<str>
     needs { std.sys.Process, ui.desktop.Host } fails { std.sys.IoError } {
-    if std.os.target() is .Linux { return linux_pick(folder, many, title)? }
+    if std.os.target() is .Linux { return linux_pick(folder, many, title, lang)? }
     let opts = ui.desktop.OpenFileOptions {
         title: .Some(title.clone()), can_choose_files: !folder,
         can_choose_directories: folder, allows_multiple: many
     }
-    let result = ui.desktop.open_files(opts) ?? fail std.sys.io(.Other { code: 1 }, "无法打开文件选择器")
+    let result = ui.desktop.open_files(opts) ?? fail std.sys.io(
+        .Other { code: 1 }, lang.text("Could not open the file picker.", "无法打开文件选择器")
+    )
     result ?? []
 }
 
@@ -61,12 +63,15 @@ fn browse(mut s: State, bus: Bus, folder: bool)
     let t = s.tools[s.selected]
     let patch = ""
     if t.op == .Patch {
-        let files = pick(false, false, "选择 IPS 补丁")?
+        let files = pick(false, false, s.lang.text("Choose an IPS patch", "选择 IPS 补丁"), s.lang)?
         if files.is_empty() { return }
-        if suffix(files[0]) != "ips" { s.notice = "请先选择 .ips 补丁文件"; return }
+        if suffix(files[0]) != "ips" {
+            s.notice = s.lang.text("Select an .ips patch file first.", "请先选择 .ips 补丁文件")
+            return
+        }
         patch = files[0].clone()
     }
-    let paths = pick(folder || accepts_dir(t.op), true, t.title)?
+    let paths = pick(folder || accepts_dir(t.op), true, t.title, s.lang)?
     if paths.is_empty() { return }
     let batch = Import {
         epoch: bus.scan_epoch.load(.Acquire),
@@ -95,7 +100,7 @@ fn action(mut s: State, move msg: Msg, bus: Bus)
     match move msg {
         .Start => {
             if s.scanning == 0 && count_phase(s, .Waiting) == 0 {
-                s.notice = "请先添加待处理的文件"
+                s.notice = s.lang.text("Add files before starting the batch.", "请先添加待处理的文件")
                 return
             }
             s.running = true
@@ -104,7 +109,7 @@ fn action(mut s: State, move msg: Msg, bus: Bus)
         .Pause => {
             s.running = false
             for row in mut s.rows { row.retry_pending = false }
-            s.notice = "暂停派发，已启动的任务会继续"
+            s.notice = s.lang.text("Queue paused. Running jobs will continue.", "暂停派发，已启动的任务会继续")
         }
         .Tick => s.ticking = false
         .Help => s.level_help = true
@@ -113,7 +118,7 @@ fn action(mut s: State, move msg: Msg, bus: Bus)
         .Browse => browse(mut s, bus, false)?
         .Directory => browse(mut s, bus, true)?
         .Output => {
-            let paths = pick(true, false, "选择输出目录")?
+            let paths = pick(true, false, s.lang.text("Choose an output folder", "选择输出目录"), s.lang)?
             if !paths.is_empty() {
                 s.prefs.out = paths[0].clone()
                 save_prefs(s)?
@@ -159,7 +164,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, bus: Bus)
     try {
         action(mut s, move msg, bus)?
     } catch {
-        std.sys.IoError { kind, path } => s.notice = io_detail(std.sys.IoError { kind, path })
+        std.sys.IoError { kind, path } => s.notice = io_detail(std.sys.IoError { kind, path }, s.lang)
     }
     let now = std.sys.Clock.now()
     while bus.events.try_recv() is .Ok(e) { receive(mut s, bus, move e, now) }

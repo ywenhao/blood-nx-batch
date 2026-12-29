@@ -18,31 +18,29 @@ jobs:
     timeout-minutes: 30
     env:
       BLOOD_CPU: generic
-      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
       - name: Install Linux desktop libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-19 lld-19 patchelf libwayland-dev libxcb1-dev \
+          sudo apt-get install -y clang-19 lld-19 patchelf curl unzip libwayland-dev libxcb1-dev \
             libxcb-randr0-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev \
             libfontconfig1-dev libdbus-1-dev libvulkan1 mesa-vulkan-drivers fonts-noto-cjk libwebkit2gtk-4.1-0
           echo "BLOOD_CC=/usr/bin/clang-19" >> "$GITHUB_ENV"
-          archive="$(python scripts/package.py --renderer-only)"
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.25
+        with:
+          version: 0.0.25
+      - name: Install the pinned Linux renderer
+        if: runner.os == 'Linux'
+        run: |
+          archive="$(blood run scripts/portable.blood -- --renderer-only)"
           unzip -q "$archive" -d "$RUNNER_TEMP/wgpu"
           sudo cp -r "$RUNNER_TEMP/wgpu/include/webgpu" /usr/local/include/
           sudo cp "$RUNNER_TEMP/wgpu/lib/libwgpu_native.so" /usr/local/lib/
           sudo ldconfig
-      - name: Install Blood on Linux and macOS
-        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.25
-        with:
-          version: 0.0.25
       - name: Verify source
         run: |
           blood --version
@@ -55,15 +53,18 @@ jobs:
         run: |
           set -eu
           mkdir -p build
-          name=nx-batch
-          blood build --frozen --release --opt 3 -o "build/$name"
-          python scripts/package.py
+          blood build --frozen --release --opt 3 -o build/nx-batch
+          blood run scripts/portable.blood
+          unpacked="$RUNNER_TEMP/unpacked"
+          mkdir -p "$unpacked"
           if [[ "$RUNNER_OS" == macOS ]]; then
-            app=(dist/nx-batch-*/"NX Batch.app/Contents/MacOS/nx-batch")
+            ditto -x -k dist/nx-batch-*.zip "$unpacked"
+            app=("$unpacked"/nx-batch-*/"NX Batch.app/Contents/MacOS/nx-batch")
           else
-            app=(dist/nx-batch-*/"$name")
+            tar -xzf dist/nx-batch-*.tar.gz -C "$unpacked"
+            app=("$unpacked"/nx-batch-*/nx-batch)
           fi
-          python tests/roundtrip.py "${app[0]}" --engine
+          blood run tests/roundtrip.blood -- "${app[0]}" --engine
           if [[ "$RUNNER_OS" == Linux ]]; then
             "${app[0]}" --screenshot build/window.png
           fi
@@ -102,20 +103,38 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 15
     env:
-      PYTHONUTF8: "1"
+      BLOOD_CPU: generic
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      # The two standalone Blood scripts do not link ui.desktop.
+      - uses: ilammy/msvc-dev-cmd@v1
         with:
-          python-version: "3.13"
+          arch: x64
+      - name: Install Blood for packaging and tests
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'blood'
+          $zip = "$dest.zip"
+          Invoke-WebRequest 'https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-windows-x86_64.zip' -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914') {
+            throw 'Blood checksum mismatch'
+          }
+          Expand-Archive $zip -DestinationPath $dest
+          $compiler = Get-ChildItem -Recurse -Path $dest -Filter blood.exe | Select-Object -First 1
+          $compiler.DirectoryName >> $env:GITHUB_PATH
+          'C:\Program Files\LLVM\bin' >> $env:GITHUB_PATH
       - uses: actions/download-artifact@v4
         with:
           name: windows-unsigned-binary
           path: build
-      - run: python scripts/package.py
-      - run: python tests/roundtrip.py dist/nx-batch-windows-x86_64/nx-batch.exe --engine
+      - run: blood run scripts/portable.blood
+      - name: Test the extracted Windows archive
+        run: |
+          $unpacked = Join-Path $env:RUNNER_TEMP 'unpacked'
+          Expand-Archive dist/nx-batch-windows-x86_64.zip -DestinationPath $unpacked
+          blood run tests/roundtrip.blood -- "$unpacked\nx-batch-windows-x86_64\nx-batch.exe" --engine
       - uses: actions/upload-artifact@v4
         with:
           name: nx-batch-windows-2025

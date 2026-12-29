@@ -65,11 +65,13 @@ nx-batch --run ips --ips ./change.ips --out ./patched ./sample.bin
 
 ## 构建和测试
 
-安装 [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) 及 [pkg/ui 所需的原生依赖](https://github.com/anomalyco/blood/blob/v0.0.25/pkg/ui/README.md#add-it-to-a-project)。Python 3.10 及以上用于打包和端到端测试，运行应用无需 Python。
+桌面界面、命令行、[打包脚本](scripts/portable.blood)和[端到端测试](tests/roundtrip.blood)都使用 Blood 编写。GitHub 的 [Linguist 语言列表](https://github.com/github-linguist/linguist/blob/main/lib/linguist/languages.yml)目前没有收录 `.blood`，因此仓库语言栏只统计了 C 平台适配代码和 Windows 交叉编译脚本。
 
-- Linux 需要 Clang 19+、Wayland、XCB、xkbcommon、FreeType、HarfBuzz、Fontconfig 的开发文件，以及 wgpu-native v29 和 Vulkan 驱动。建议安装 Noto Sans CJK SC。文件对话框使用 KDialog 或 Zenity。容器转换需要 WebKitGTK 4.1，例如 Ubuntu 的 libwebkit2gtk-4.1-0 或 Fedora 的 webkit2gtk4.1。打包需要 `patchelf`。
+安装 [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) 及 [pkg/ui 所需的原生依赖](https://github.com/anomalyco/blood/blob/v0.0.25/pkg/ui/README.md#add-it-to-a-project)。打包使用 `curl` 和系统归档工具。构建、测试和运行均无需安装 Python。
+
+- Linux 需要 Clang 19+、Wayland、XCB、xkbcommon、FreeType、HarfBuzz、Fontconfig 的开发文件，以及 wgpu-native v29 和 Vulkan 驱动。建议安装 Noto Sans CJK SC。文件对话框使用 KDialog 或 Zenity。容器转换需要 WebKitGTK 4.1，例如 Ubuntu 的 libwebkit2gtk-4.1-0 或 Fedora 的 webkit2gtk4.1。打包需要 `tar`、`unzip` 和 `patchelf`。构建前可运行 `blood run scripts/portable.blood -- --renderer-only` 下载并校验 wgpu-native 压缩包。
 - macOS 需要 Xcode Command Line Tools 16.3 或更新版本。
-- Windows x64 使用 Linux 交叉编译。Blood 0.0.25 在原生 Windows 构建时会遇到 [ui.desktop 的上游问题](https://github.com/anomalyco/blood/issues/214)。在 x86-64 Linux 安装 Blood，执行 `blood pkg fetch` 和 `bash scripts/windows-cross.sh`。脚本校验 LLVM-MinGW 的 SHA-256，编译 Blood 导出的 Windows IR 和原生 C 源码。将 `build/nx-batch.exe` 放入 Windows 检出目录的同名位置，执行 `python scripts/package.py` 和 `python tests/roundtrip.py dist/nx-batch-windows-x86_64/nx-batch.exe --engine`。
+- Windows x64 使用 Linux 交叉编译。Blood 0.0.25 在原生 Windows 构建时会遇到 [ui.desktop 的上游问题](https://github.com/anomalyco/blood/issues/214)。在 x86-64 Linux 安装 Blood，执行 `blood pkg fetch` 和 `bash scripts/windows-cross.sh`。脚本校验 LLVM-MinGW 的 SHA-256，编译 Blood 导出的 Windows IR 和原生 C 源码。将 `build/nx-batch.exe` 放入 Windows 检出目录的同名位置。在安装了 Blood 0.0.25、LLVM 和 Windows SDK 的 x64 开发者终端中执行 `blood run scripts/portable.blood` 和 `blood run tests/roundtrip.blood -- dist/nx-batch-windows-x86_64/nx-batch.exe --engine`。这两个脚本可独立运行，无需链接 `ui.desktop`。
 
 ```sh
 blood pkg fetch
@@ -78,8 +80,8 @@ blood lint --frozen
 blood test --frozen
 mkdir -p build
 blood build --frozen --release --opt 3 -o build/nx-batch
-python3 tests/roundtrip.py build/nx-batch
-python3 scripts/package.py
+blood run tests/roundtrip.blood -- build/nx-batch
+blood run scripts/portable.blood
 ```
 
-打包脚本从官方发布页下载固定版本的运行时依赖并校验 SHA-256，在 `dist/` 下生成便携目录和压缩包。用 `python3 tests/roundtrip.py <便携包内的主程序路径> --engine` 可同时测试 NUP 打包、校验及解包。所有测试均使用临时生成的输入。三端自动构建步骤见 [native.yml](.github/workflows/native.yml)。
+打包脚本从官方发布页下载固定版本的运行时依赖并校验 SHA-256，在 `dist/` 下生成便携目录和压缩包。用 `blood run scripts/portable.blood -- --binary 路径` 可指定其他构建产物。用 `blood run tests/roundtrip.blood -- <便携包内的主程序路径> --engine` 可同时测试 NUP 打包、校验及解包。所有测试均使用临时生成的输入。[三端自动构建流程](.github/workflows/native.yml)会解压生成的发布包，再运行上述测试。

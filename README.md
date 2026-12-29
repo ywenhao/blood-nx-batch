@@ -76,11 +76,13 @@ Pass multiple input paths to one command. Use `--part-size` to specify the numbe
 
 ## Build and test
 
-Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and the [native dependencies for `pkg/ui`](https://github.com/anomalyco/blood/blob/v0.0.25/pkg/ui/README.md#add-it-to-a-project). Packaging and end-to-end tests use Python 3.10 or later. The packaged app runs without Python.
+The desktop UI, CLI, [packager](scripts/portable.blood) and [end-to-end tests](tests/roundtrip.blood) are written in Blood. GitHub's [Linguist language list](https://github.com/github-linguist/linguist/blob/main/lib/linguist/languages.yml) currently omits `.blood` files, so the language bar only counts the C platform helpers and the Windows cross-build script.
 
-- **Linux** requires Clang 19+, the development files for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig, plus wgpu-native v29 and a Vulkan driver. Install KDialog or Zenity for file selection and WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on Ubuntu or `webkit2gtk4.1` on Fedora) for conversions. Packaging uses `patchelf`. Noto Sans CJK SC is recommended for Chinese text.
+Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and the [native dependencies for `pkg/ui`](https://github.com/anomalyco/blood/blob/v0.0.25/pkg/ui/README.md#add-it-to-a-project). Packaging uses `curl` and the system archive tools. Building, testing and running NX Batch require no Python installation.
+
+- **Linux** requires Clang 19+, the development files for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig, plus wgpu-native v29 and a Vulkan driver. Install KDialog or Zenity for file selection and WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on Ubuntu or `webkit2gtk4.1` on Fedora) for conversions. Packaging uses `tar`, `unzip` and `patchelf`. Run `blood run scripts/portable.blood -- --renderer-only` to download and verify the wgpu-native archive before building. Noto Sans CJK SC is recommended for Chinese text.
 - **macOS** requires Xcode Command Line Tools 16.3 or later.
-- **Windows x64** uses a Linux cross-build due to an [upstream `ui.desktop` issue](https://github.com/anomalyco/blood/issues/214) in Blood 0.0.25. On x86-64 Linux, run `blood pkg fetch` and `bash scripts/windows-cross.sh`. The script verifies LLVM-MinGW by SHA-256 and compiles the Windows IR and native C sources. Copy `build/nx-batch.exe` to the same path in a Windows checkout. Run `python scripts/package.py` and `python tests/roundtrip.py dist/nx-batch-windows-x86_64/nx-batch.exe --engine` there.
+- **Windows x64** uses a Linux cross-build due to an [upstream `ui.desktop` issue](https://github.com/anomalyco/blood/issues/214) in Blood 0.0.25. On x86-64 Linux, run `blood pkg fetch` and `bash scripts/windows-cross.sh`. The script verifies LLVM-MinGW by SHA-256 and compiles the Windows IR and native C sources. Copy `build/nx-batch.exe` to the same path in a Windows checkout. In an x64 developer shell with Blood 0.0.25, LLVM and the Windows SDK, run `blood run scripts/portable.blood` and `blood run tests/roundtrip.blood -- dist/nx-batch-windows-x86_64/nx-batch.exe --engine`. Both scripts run independently of `ui.desktop`.
 
 For Linux or macOS, run the following from the repository root.
 
@@ -91,8 +93,8 @@ blood lint --frozen
 blood test --frozen
 mkdir -p build
 blood build --frozen --release --opt 3 -o build/nx-batch
-python3 tests/roundtrip.py build/nx-batch
-python3 scripts/package.py
+blood run tests/roundtrip.blood -- build/nx-batch
+blood run scripts/portable.blood
 ```
 
-The packaging script downloads pinned dependencies from their official releases, verifies SHA-256 digests and writes a portable folder and archive to `dist/`. To test NUP creation, verification and extraction, run `python3 tests/roundtrip.py <path-to-packaged-executable> --engine`. Tests generate disposable inputs. See [native.yml](.github/workflows/native.yml) for all three platform builds.
+The packager downloads pinned dependencies from their official releases, verifies SHA-256 digests and writes a portable folder and archive to `dist/`. To package a different build, use `blood run scripts/portable.blood -- --binary PATH`. Run `blood run tests/roundtrip.blood -- <path-to-packaged-executable> --engine` to include NUP creation, verification and extraction. Tests generate disposable inputs. The [three-platform workflow](.github/workflows/native.yml) runs these checks on freshly extracted archives.

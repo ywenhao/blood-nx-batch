@@ -1,6 +1,6 @@
 Package {
     name: "blood-nx-batch"
-    version: "0.2.1"
+    version: "0.3.0"
     entry: "blood_nx_batch.main"
     toolchain: "0.0.30"
     windows: Windows {

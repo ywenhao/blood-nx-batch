@@ -247,16 +247,6 @@ fn crc32(data: [u8]) -> u32 {
     crc ^ 0xFFFFFFFFu32
 }
 
-fn adler32(data: [u8]) -> u32 {
-    let a = 1u32
-    let b = 0u32
-    for i in 0u64..data.len {
-        a = (a + data[i].to_u32()) % 65521u32
-        b = (b + a) % 65521u32
-    }
-    (b << 16u32) | a
-}
-
 fn push_chunk(mut out: std.bytes.Bytes, tag: [u8], payload: [u8]) {
     out.push_u32_be(payload.len.to_u32())
     let crc_buf = std.bytes.Bytes.with_capacity(4u64 + payload.len)
@@ -266,40 +256,20 @@ fn push_chunk(mut out: std.bytes.Bytes, tag: [u8], payload: [u8]) {
     out.push_u32_be(crc32(crc_buf.view_of()))
 }
 
-fn zlib_stored(raw: [u8]) -> std.bytes.Bytes {
-    let z = std.bytes.Bytes.with_capacity(raw.len + (raw.len / 65535u64 + 1u64) * 5u64 + 6u64)
-    z.push_byte(0x78u8)
-    z.push_byte(0x01u8)
-    let pos = 0u64
-    let max_block = 65535u64
-    loop {
-        let left = raw.len - pos
-        let take = if left > max_block { max_block } else { left }
-        let final_flag = if pos + take >= raw.len { 1u8 } else { 0u8 }
-        z.push_byte(final_flag)
-        let len16 = take.to_u16()
-        let nlen16 = len16 ^ 0xFFFFu16
-        z.push_u16_le(len16)
-        z.push_u16_le(nlen16)
-        if take > 0u64 {
-            z.push_bytes(raw[pos..pos + take])
-        }
-        pos += take
-        if pos >= raw.len { break }
-    }
-    z.push_u32_be(adler32(raw))
-    z
-}
-
 fn encode_png(size: u64, rgba: [u8]) -> Vec<u8> {
+    // PNG Sub filter (filter byte 1) per scanline dramatically improves deflate ratio on gradients.
     let row_bytes = size * 4u64
     let raw = std.bytes.Bytes.with_capacity(size * (row_bytes + 1u64))
     for y in 0u64..size {
-        raw.push_byte(0u8)
+        raw.push_byte(1u8)
         let off = y * row_bytes
-        raw.push_bytes(rgba[off..off + row_bytes])
+        for x in 0u64..row_bytes {
+            let cur = rgba[off + x]
+            let left = if x >= 4u64 { rgba[off + x - 4u64] } else { 0u8 }
+            raw.push_byte(cur.wrapping_sub(left))
+        }
     }
-    let idat = zlib_stored(raw.view_of())
+    let idat = std.compress.deflate.deflate_zlib_level(raw.view_of(), 9u8)
     let png = std.bytes.Bytes.with_capacity(64u64 + idat.len())
     let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
     png.push_bytes(sig)

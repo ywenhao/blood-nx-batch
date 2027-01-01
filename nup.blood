@@ -1,0 +1,908 @@
+// Pure-Blood NUPv1 (NUP\x01 + TOC\x01) archive packer, unpacker, and verifier.
+// Compatible with OunceCake, Eden/Eglantine, and NXPress NUP containers.
+namespace blood_nx_batch
+
+const NUP_SUPERBLOCK_SIZE: u64 = 128u64
+const NUP_TOC_HDR_SIZE: u64 = 48u64
+const NUP_PKG_REC_SIZE: u64 = 64u64
+const NUP_DIR_REC_SIZE: u64 = 24u64
+const NUP_FILE_REC_SIZE: u64 = 80u64
+const NUP_NO_DIR: u32 = 0xFFFFFFFFu32
+const NUP_MAX_DEPTH: u64 = 128u64
+
+struct NupBuildDir {
+    name: str
+    children: Vec<u32>
+}
+
+struct NupBuildPkg {
+    title_id: u64
+    version: u32
+    pkg_type: u8
+    root_dir: u32
+    exefs_dir: u32 = NUP_NO_DIR
+    romfs_dir: u32 = NUP_NO_DIR
+    npdm_bytes: Vec<u8> = []
+    meta_offset: u64 = 0u64
+    meta_size: u32 = 0u32
+}
+
+struct NupBuildFile {
+    name: str
+    src_path: str
+    size: u64
+    extent_offset: u64 = 0u64
+    extent_size: u64 = 0u64
+    codec: u8 = 0u8
+    sha256: [u8; 32] = [0u8; 32]
+}
+
+@derive(Copy)
+struct NupExtent {
+    offset: u64
+    size: u64
+    codec: u8
+}
+
+priv fn parse_u32_decimal(s: str) -> Option<u32> {
+    let raw: [u8] = s
+    if raw.is_empty() || raw.len > 10u64 { return .None }
+    let v = 0u64
+    for i in 0u64..raw.len {
+        let b = raw[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        v = v * 10u64 + (b - 48u8).to_u64()
+        if v > 0xFFFFFFFFu64 { return .None }
+    }
+    .Some(v.to_u32())
+}
+
+priv fn parse_u64_hex16(s: str) -> Option<u64> {
+    let raw: [u8] = s
+    if raw.len != 16u64 { return .None }
+    let v = 0u64
+    for i in 0u64..16u64 {
+        let b = raw[i]
+        let d = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u64() }
+        else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u64() }
+        else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u64() }
+        else { return .None }
+        v = (v << 4u64) | d
+    }
+    .Some(v)
+}
+
+priv fn is_dir_path(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(info) {
+        info.kind is .Dir
+    } else {
+        false
+    }
+}
+
+priv fn scan_nup_tree(
+    dir_path: str,
+    dir_idx: u32,
+    depth: u64,
+    mut dirs: Vec<NupBuildDir>,
+    mut files: Vec<NupBuildFile>,
+    mut total_bytes: u64,
+    mut npdm_path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if depth > NUP_MAX_DEPTH {
+        fail Problem { en: "Folder nesting exceeds NUP limit.", zh: "目录层级过深，超出 NUP 限制" }
+    }
+    let entries = std.sys.Fs.list(dir_path)?
+    let sub_dirs = Vec.new<str>()
+    let sub_files = Vec.new<str>()
+    for e in entries {
+        if e.kind is .Symlink || !safe_entry_name(e.name) { continue }
+        if e.kind is .Dir { sub_dirs.push(e.name.clone()) }
+        else if e.kind is .File { sub_files.push(e.name.clone()) }
+    }
+    sub_dirs.sort()
+    sub_files.sort()
+
+    for name in sub_dirs {
+        let child_idx = dirs.len().to_u32()
+        dirs.push(NupBuildDir { name: name.clone(), children: Vec.new<u32>() })
+        dirs[dir_idx.to_u64()].children.push(child_idx)
+        scan_nup_tree(
+            join(dir_path, name),
+            child_idx,
+            depth + 1u64,
+            mut dirs,
+            mut files,
+            mut total_bytes,
+            mut npdm_path,
+        )?
+    }
+    for name in sub_files {
+        let fpath = join(dir_path, name)
+        let fsz = std.sys.Fs.stat(fpath)?.len
+        let file_idx = files.len()
+        if npdm_path.is_empty() && std.text.ascii_lower_str(name) == "main.npdm" {
+            npdm_path = fpath.clone()
+        }
+        files.push(NupBuildFile {
+            name: name.clone(),
+            src_path: move fpath,
+            size: fsz,
+        })
+        total_bytes += fsz
+        // Placeholder: encode file child with high bit set; patched once dir_count is final.
+        dirs[dir_idx.to_u64()].children.push(0x80000000u32 | file_idx.to_u32())
+    }
+}
+
+priv fn build_nup_tlv(typ: u16, payload: [u8], mut out: std.bytes.Bytes) {
+    out.push_u16_le(typ)
+    out.push_u16_le(0u16)
+    out.push_u32_le(payload.len.to_u32())
+    out.push_bytes(payload)
+}
+
+pub fn op_pack_nup(j: Job, dir: str, bus: Bus)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    let source = j.inputs[0u64]
+    let folder_name = base(source)
+    let dirs = Vec.new<NupBuildDir>()
+    let files = Vec.new<NupBuildFile>()
+    let pkgs = Vec.new<NupBuildPkg>()
+    let total_bytes = 0u64
+
+    // Detect OunceCake multi-package layout (base/, updates/<ver>/, dlc/<tid>/).
+    let base_sub = join(source, "base")
+    let has_ouncecake = is_dir_path(base_sub)
+    let primary_tid = 0u64
+    let primary_ver = 0u32
+
+    if has_ouncecake {
+        // 1. Base package.
+        let base_root = dirs.len().to_u32()
+        dirs.push(NupBuildDir { name: "", children: Vec.new<u32>() })
+        let base_npdm = ""
+        scan_nup_tree(base_sub, base_root, 0u64, mut dirs, mut files, mut total_bytes, mut base_npdm)?
+        let base_npdm_bytes = Vec.new<u8>()
+        if !base_npdm.is_empty() {
+            if (try std.sys.Fs.read(base_npdm)) is .Ok(raw) {
+                if parse_npdm_program_id(raw.view_of()) is .Some(pid) {
+                    primary_tid = pid
+                }
+                base_npdm_bytes = move raw
+            }
+        }
+        pkgs.push(NupBuildPkg {
+            title_id: primary_tid,
+            version: 0u32,
+            pkg_type: 0u8,
+            root_dir: base_root,
+            npdm_bytes: move base_npdm_bytes,
+        })
+
+        // 2. Optional updates/<version>/ packages.
+        let upd_dir = join(source, "updates")
+        if is_dir_path(upd_dir) {
+            let upd_entries = std.sys.Fs.list(upd_dir)?
+            let upd_names = Vec.new<str>()
+            for e in upd_entries {
+                if e.kind is .Dir && safe_entry_name(e.name) { upd_names.push(e.name.clone()) }
+            }
+            upd_names.sort()
+            for uname in upd_names {
+                let ver_text = if uname.starts_with("v") || uname.starts_with("V") {
+                    uname[1u64..uname.len()]
+                } else {
+                    uname
+                }
+                let .Some(ver) = parse_u32_decimal(ver_text) else { continue }
+                let uroot = dirs.len().to_u32()
+                dirs.push(NupBuildDir { name: "", children: Vec.new<u32>() })
+                let unpdm = ""
+                scan_nup_tree(join(upd_dir, uname), uroot, 0u64, mut dirs, mut files, mut total_bytes, mut unpdm)?
+                let unpdm_bytes = Vec.new<u8>()
+                let utid = if primary_tid != 0u64 {
+                    (primary_tid & 0xFFFFFFFFFFFFE000u64) | 0x800u64
+                } else {
+                    0u64
+                }
+                if !unpdm.is_empty() {
+                    if (try std.sys.Fs.read(unpdm)) is .Ok(raw) {
+                        if parse_npdm_program_id(raw.view_of()) is .Some(pid) {
+                            utid = (pid & 0xFFFFFFFFFFFFE000u64) | 0x800u64
+                        }
+                        unpdm_bytes = move raw
+                    }
+                }
+                if ver > primary_ver { primary_ver = ver }
+                pkgs.push(NupBuildPkg {
+                    title_id: utid,
+                    version: ver,
+                    pkg_type: 1u8,
+                    root_dir: uroot,
+                    npdm_bytes: move unpdm_bytes,
+                })
+            }
+        }
+
+        // 3. Optional dlc/<16-hex-tid>/ packages.
+        let dlc_dir = join(source, "dlc")
+        if is_dir_path(dlc_dir) {
+            let dlc_entries = std.sys.Fs.list(dlc_dir)?
+            let dlc_names = Vec.new<str>()
+            for e in dlc_entries {
+                if e.kind is .Dir && safe_entry_name(e.name) { dlc_names.push(e.name.clone()) }
+            }
+            dlc_names.sort()
+            for dname in dlc_names {
+                let .Some(dtid) = parse_u64_hex16(dname) else { continue }
+                let droot = dirs.len().to_u32()
+                dirs.push(NupBuildDir { name: "", children: Vec.new<u32>() })
+                let dnpdm = ""
+                scan_nup_tree(join(dlc_dir, dname), droot, 0u64, mut dirs, mut files, mut total_bytes, mut dnpdm)?
+                pkgs.push(NupBuildPkg {
+                    title_id: dtid,
+                    version: 0u32,
+                    pkg_type: 2u8,
+                    root_dir: droot,
+                })
+            }
+        }
+    } else {
+        dirs.push(NupBuildDir { name: "", children: Vec.new<u32>() })
+        let npdm_path = ""
+        scan_nup_tree(source, 0u32, 0u64, mut dirs, mut files, mut total_bytes, mut npdm_path)?
+        let npdm_bytes = Vec.new<u8>()
+        if !npdm_path.is_empty() {
+            if (try std.sys.Fs.read(npdm_path)) is .Ok(raw) {
+                if parse_npdm_program_id(raw.view_of()) is .Some(pid) {
+                    primary_tid = pid
+                }
+                npdm_bytes = move raw
+            }
+        }
+        pkgs.push(NupBuildPkg {
+            title_id: primary_tid,
+            version: 0u32,
+            pkg_type: 0u8,
+            root_dir: 0u32,
+            npdm_bytes: move npdm_bytes,
+        })
+    }
+
+    if files.is_empty() {
+        fail Problem { en: "The folder contains no readable files.", zh: "文件夹内没有可打包的文件" }
+    }
+
+    // Finalize file child indices and locate each package's exefs / romfs direct subdirectories.
+    let dir_count = dirs.len().to_u32()
+    for d in mut dirs {
+        for ci in 0u64..d.children.len() {
+            let raw = d.children[ci]
+            if (raw & 0x80000000u32) != 0u32 {
+                d.children[ci] = dir_count + (raw & 0x7FFFFFFFu32)
+            }
+        }
+    }
+    for pi in 0u64..pkgs.len() {
+        let rdir = pkgs[pi].root_dir.to_u64()
+        for c in dirs[rdir].children {
+            if c < dir_count {
+                let lower = std.text.ascii_lower_str(dirs[c.to_u64()].name)
+                if lower == "exefs" { pkgs[pi].exefs_dir = c }
+                else if lower == "romfs" { pkgs[pi].romfs_dir = c }
+            }
+        }
+    }
+
+    // Precompute TOC layout & string pool so we know exact blob_offset before streaming extents.
+    let pool = std.bytes.Bytes.new()
+    let dir_name_offs = Vec.with_capacity<u32>(dirs.len())
+    let dir_first_child = Vec.with_capacity<u32>(dirs.len())
+    let flat_children = Vec.new<u32>()
+    for d in dirs {
+        dir_name_offs.push(pool.len().to_u32())
+        pool.push_str(d.name)
+        dir_first_child.push(flat_children.len().to_u32())
+        for ch in d.children { flat_children.push(ch) }
+    }
+    let file_name_offs = Vec.with_capacity<u32>(files.len())
+    for f in files {
+        file_name_offs.push(pool.len().to_u32())
+        pool.push_str(f.name)
+    }
+
+    let records_end = NUP_TOC_HDR_SIZE
+        + pkgs.len() * NUP_PKG_REC_SIZE
+        + dirs.len() * NUP_DIR_REC_SIZE
+        + files.len() * NUP_FILE_REC_SIZE
+    let pool_offset = records_end + flat_children.len() * 4u64
+    let toc_size = pool_offset + pool.len()
+    let blob_offset = align_up(NUP_SUPERBLOCK_SIZE + toc_size, 16u64)
+
+    let tid_hex = std.text.ascii_upper_str(format_hex_u64(primary_tid))
+    let out_name = "$folder_name [$tid_hex][v$primary_ver].nup"
+    let out_path = join(dir, out_name)
+    let dst = std.sys.Fs.open(out_path, .ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move dst)
+
+    // Reserve space for Superblock + TOC + alignment gap; written at the end once extents & hashes finish.
+    let zero_chunk: [u8; 4096] = [0u8; 4096]
+    let reserved = 0u64
+    while reserved < blob_offset {
+        let take = std.num.min(blob_offset - reserved, 4096u64)
+        std.sys.Fs.write_all(dst, zero_chunk[0u64..take])?
+        reserved += take
+    }
+
+    // Stream each file: compute SHA-256, deduplicate identical files by content hash, and compress with Zstd.
+    let stage = bus.language().text("Packaging", "打包中")
+    let m = Meter { id: j.id, total: total_bytes }
+    let cur_off = blob_offset
+    let wlog = level_to_window_log(j.level)
+    let read_buf = std.bytes.Bytes.with_capacity(STREAM_CHUNK)
+    let enc_out = Vec.with_capacity<u8>(STREAM_CHUNK + 65536u64)
+    let stage_zst = join(dir, ".nup-file.zst")
+    let seen_extents = Map.new<str, NupExtent>()
+
+    for fi in 0u64..files.len() {
+        guard(bus, j.id)?
+        let fsz = files[fi].size
+        let src_path = files[fi].src_path.clone()
+        if fsz == 0u64 {
+            files[fi].sha256 = std.crypto.sha256("")
+            files[fi].extent_offset = 0u64
+            files[fi].extent_size = 0u64
+            files[fi].codec = 0u8
+            continue
+        }
+        let src = std.sys.Fs.open(src_path, .Read)?
+        defer std.sys.Fs.close_quiet(move src)
+        let hasher = std.crypto.Sha256.new()
+
+        // Try streaming Zstd into a temporary staging file if file >= 64 bytes; else read directly.
+        if fsz >= 64u64 {
+            let zfd = std.sys.Fs.open(stage_zst, .ReadWriteCreateNew)?
+            defer {
+                std.sys.Fs.close_quiet(move zfd)
+                std.sys.Fs.remove(stage_zst) ?? ()
+            }
+            let enc = std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions {
+                window_log: wlog,
+                checksum: false,
+                content_size: .Some(fsz),
+            })
+            let zlen = 0u64
+            let done = 0u64
+            while done < fsz {
+                guard(bus, j.id)?
+                read_buf.clear()
+                let take = std.num.min(fsz - done, STREAM_CHUNK)
+                read_exact_into(src, done, take, mut read_buf)?
+                hasher.update(read_buf.view_of())
+                enc_out.clear()
+                enc.push(read_buf.view_of(), mut enc_out)
+                if !enc_out.is_empty() {
+                    std.sys.Fs.write_all(zfd, enc_out.view_of())?
+                    zlen += enc_out.len()
+                }
+                done += take
+                advance(mut m, bus, take, stage)?
+            }
+            enc_out.clear()
+            enc.finish(mut enc_out) catch {
+                _ => fail invalid()
+            }
+            if !enc_out.is_empty() {
+                std.sys.Fs.write_all(zfd, enc_out.view_of())?
+                zlen += enc_out.len()
+            }
+            let digest = hasher.finish()
+            files[fi].sha256 = digest
+            let dkey = "${fsz}:${std.enc.hex_str(digest)}"
+            if seen_extents.lookup(dkey) is .Some(prev) {
+                files[fi].extent_offset = prev.offset
+                files[fi].extent_size = prev.size
+                files[fi].codec = prev.codec
+                continue
+            }
+            let aligned = align_up(cur_off, 16u64)
+            if aligned > cur_off {
+                std.sys.Fs.write_all(dst, zero_chunk[0u64..aligned - cur_off])?
+                cur_off = aligned
+            }
+            files[fi].extent_offset = cur_off
+            if zlen < fsz {
+                let copied = 0u64
+                while copied < zlen {
+                    read_buf.clear()
+                    let take = std.num.min(zlen - copied, STREAM_CHUNK)
+                    read_exact_into(zfd, copied, take, mut read_buf)?
+                    std.sys.Fs.write_all(dst, read_buf.view_of())?
+                    copied += take
+                }
+                files[fi].extent_size = zlen
+                files[fi].codec = 1u8
+                seen_extents.insert(move dkey, NupExtent { offset: cur_off, size: zlen, codec: 1u8 })
+                cur_off += zlen
+            } else {
+                let copied = 0u64
+                while copied < fsz {
+                    read_buf.clear()
+                    let take = std.num.min(fsz - copied, STREAM_CHUNK)
+                    read_exact_into(src, copied, take, mut read_buf)?
+                    std.sys.Fs.write_all(dst, read_buf.view_of())?
+                    copied += take
+                }
+                files[fi].extent_size = fsz
+                files[fi].codec = 0u8
+                seen_extents.insert(move dkey, NupExtent { offset: cur_off, size: fsz, codec: 0u8 })
+                cur_off += fsz
+            }
+        } else {
+            read_buf.clear()
+            read_exact_into(src, 0u64, fsz, mut read_buf)?
+            hasher.update(read_buf.view_of())
+            advance(mut m, bus, fsz, stage)?
+            let digest = hasher.finish()
+            files[fi].sha256 = digest
+            let dkey = "${fsz}:${std.enc.hex_str(digest)}"
+            if seen_extents.lookup(dkey) is .Some(prev) {
+                files[fi].extent_offset = prev.offset
+                files[fi].extent_size = prev.size
+                files[fi].codec = prev.codec
+                continue
+            }
+            let aligned = align_up(cur_off, 16u64)
+            if aligned > cur_off {
+                std.sys.Fs.write_all(dst, zero_chunk[0u64..aligned - cur_off])?
+                cur_off = aligned
+            }
+            std.sys.Fs.write_all(dst, read_buf.view_of())?
+            files[fi].extent_offset = cur_off
+            files[fi].extent_size = fsz
+            files[fi].codec = 0u8
+            seen_extents.insert(move dkey, NupExtent { offset: cur_off, size: fsz, codec: 0u8 })
+            cur_off += fsz
+        }
+    }
+
+    // Write per-package TLV metadata blocks at 16-byte aligned tail.
+    for pi in 0u64..pkgs.len() {
+        let aligned_meta = align_up(cur_off, 16u64)
+        if aligned_meta > cur_off {
+            std.sys.Fs.write_all(dst, zero_chunk[0u64..aligned_meta - cur_off])?
+            cur_off = aligned_meta
+        }
+        let meta = std.bytes.Bytes.new()
+        if !pkgs[pi].npdm_bytes.is_empty() {
+            build_nup_tlv(0x0001u16, pkgs[pi].npdm_bytes.view_of(), mut meta)
+        }
+        build_nup_tlv(0x0005u16, std.bytes.of_str(folder_name).view_of(), mut meta)
+        if pkgs[pi].pkg_type == 0u8 {
+            build_nup_tlv(0x0008u16, std.bytes.of_str(folder_name).view_of(), mut meta)
+        }
+        pkgs[pi].meta_offset = cur_off
+        pkgs[pi].meta_size = meta.len().to_u32()
+        std.sys.Fs.write_all(dst, meta.view_of())?
+        cur_off += meta.len()
+    }
+    let file_size = cur_off
+
+    // Build TOC bytes and compute TOC SHA-256.
+    let toc = std.bytes.Bytes.with_capacity(toc_size)
+    toc.push_str("TOC")
+    toc.push_byte(1u8)
+    toc.push_u32_le(pkgs.len().to_u32())
+    toc.push_u64_le(dirs.len())
+    toc.push_u64_le(files.len())
+    toc.push_u64_le(pool_offset)
+    toc.push_u64_le(pool.len())
+    toc.push_u64_le(0u64)
+
+    // PackageRecords (64 bytes each).
+    for pkg in pkgs {
+        toc.push_u64_le(pkg.title_id)
+        toc.push_u32_le(pkg.root_dir)
+        toc.push_u32_le(pkg.exefs_dir)
+        toc.push_u32_le(pkg.romfs_dir)
+        toc.push_u32_le(pkg.version)
+        toc.push_byte(pkg.pkg_type)
+        toc.push_byte(0u8)
+        toc.push_u16_le(0u16)
+        toc.push_u32_le(0u32)
+        toc.push_u64_le(pkg.meta_offset)
+        toc.push_u32_le(pkg.meta_size)
+        for _i in 0u64..20u64 { toc.push_byte(0u8) }
+    }
+
+    // DirRecords (24 bytes each).
+    for i in 0u64..dirs.len() {
+        toc.push_u32_le(dir_name_offs[i])
+        toc.push_u32_le(dirs[i].name.len().to_u32())
+        toc.push_u32_le(dir_first_child[i])
+        toc.push_u32_le(dirs[i].children.len().to_u32())
+        toc.push_u64_le(0u64)
+    }
+
+    // FileRecords (80 bytes each).
+    for i in 0u64..files.len() {
+        toc.push_u32_le(file_name_offs[i])
+        toc.push_u32_le(files[i].name.len().to_u32())
+        toc.push_u64_le(files[i].size)
+        toc.push_u64_le(files[i].extent_offset)
+        toc.push_u64_le(files[i].extent_size)
+        toc.push_bytes(files[i].sha256)
+        toc.push_byte(files[i].codec)
+        toc.push_byte(0u8)
+        toc.push_u16_le(0u16)
+        for _k in 0u64..12u64 { toc.push_byte(0u8) }
+    }
+
+    // Children array + String pool.
+    for ch in flat_children { toc.push_u32_le(ch) }
+    toc.push_bytes(pool.view_of())
+
+    let toc_sha = std.crypto.sha256(toc.view_of())
+
+    // Build 128-byte Superblock.
+    let sb = std.bytes.Bytes.with_capacity(NUP_SUPERBLOCK_SIZE)
+    sb.push_str("NUP")
+    sb.push_byte(1u8)
+    sb.push_u16_le(NUP_SUPERBLOCK_SIZE.to_u16())
+    sb.push_u16_le(1u16)
+    sb.push_u64_le(NUP_SUPERBLOCK_SIZE)
+    sb.push_u64_le(toc.len())
+    sb.push_bytes(toc_sha)
+    sb.push_u64_le(blob_offset)
+    sb.push_u64_le(file_size)
+    sb.push_u32_le(pkgs.len().to_u32())
+    sb.push_u32_le(0u32)
+    // Deterministic UUID derived from TOC SHA-256 (v4 variant bits set).
+    let uuid: [u8; 16] = [0u8; 16]
+    for k in 0u64..16u64 { uuid[k] = toc_sha[k] }
+    uuid[6u64] = (uuid[6u64] & 0x0Fu8) | 0x40u8
+    uuid[8u64] = (uuid[8u64] & 0x3Fu8) | 0x80u8
+    sb.push_bytes(uuid)
+    for _k in 0u64..32u64 { sb.push_byte(0u8) }
+
+    write_at(dst, 0u64, sb.view_of())?
+    write_at(dst, NUP_SUPERBLOCK_SIZE, toc.view_of())?
+    std.sys.Fs.sync(dst, .Ordered)?
+}
+
+// ---------------------------------------------------------------------------
+// NUPv1 Reader, Verifier, and Unpacker
+// ---------------------------------------------------------------------------
+
+struct NupParsedDir {
+    name: str
+    first_child: u64
+    child_count: u64
+}
+
+struct NupParsedFile {
+    name: str
+    size: u64
+    extent_offset: u64
+    extent_size: u64
+    sha256: [u8; 32]
+    codec: u8
+}
+
+@derive(Copy)
+struct NupParsedPkg {
+    title_id: u64
+    root_dir: u64
+    version: u32
+    pkg_type: u8
+}
+
+struct NupParsed {
+    packages: Vec<NupParsedPkg>
+    dirs: Vec<NupParsedDir>
+    files: Vec<NupParsedFile>
+    children: Vec<u64>
+}
+
+priv fn parse_nup_fd(fd: std.os.Fd, actual_size: u64) -> NupParsed
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if actual_size < NUP_SUPERBLOCK_SIZE { fail invalid() }
+    let sb_bytes = read_slice_exact(fd, 0u64, NUP_SUPERBLOCK_SIZE)?
+    let sb = sb_bytes.view_of()
+    if sb[0u64] != 78u8 || sb[1u64] != 85u8 || sb[2u64] != 80u8 || sb[3u64] != 1u8 { fail invalid() }
+    let hdr_size = std.bytes.load_u16_le(sb, 4u64).to_u64()
+    let toc_offset = std.bytes.load_u64_le(sb, 8u64)
+    let toc_size = std.bytes.load_u64_le(sb, 16u64)
+    let expected_sha: [u8; 32] = [0u8; 32]
+    for k in 0u64..32u64 { expected_sha[k] = sb[24u64 + k] }
+    let blob_offset = std.bytes.load_u64_le(sb, 56u64)
+    let file_size = std.bytes.load_u64_le(sb, 64u64)
+    let pkg_count = std.bytes.load_u32_le(sb, 72u64).to_u64()
+    let flags = std.bytes.load_u32_le(sb, 76u64)
+    if hdr_size < NUP_SUPERBLOCK_SIZE || flags != 0u32 || file_size != actual_size ||
+        toc_offset < NUP_SUPERBLOCK_SIZE || blob_offset > file_size || toc_offset > blob_offset ||
+        toc_size > blob_offset - toc_offset || (blob_offset % 16u64) != 0u64 ||
+        toc_size < NUP_TOC_HDR_SIZE || toc_size > 67108864u64 || pkg_count == 0u64 {
+        fail invalid()
+    }
+
+    let toc_bytes = read_slice_exact(fd, toc_offset, toc_size)?
+    let tb = toc_bytes.view_of()
+    if !bytes_eq_32(std.crypto.sha256(tb), expected_sha) {
+        fail Problem { en: "NUP table of contents checksum mismatch.", zh: "NUP 目录表校验和不匹配" }
+    }
+    if tb[0u64] != 84u8 || tb[1u64] != 79u8 || tb[2u64] != 67u8 || tb[3u64] != 1u8 { fail invalid() }
+    if std.bytes.load_u32_le(tb, 4u64).to_u64() != pkg_count { fail invalid() }
+    let dir_count = std.bytes.load_u64_le(tb, 8u64)
+    let file_count = std.bytes.load_u64_le(tb, 16u64)
+    let pool_offset = std.bytes.load_u64_le(tb, 24u64)
+    let pool_size = std.bytes.load_u64_le(tb, 32u64)
+    if dir_count > toc_size / NUP_DIR_REC_SIZE || file_count > toc_size / NUP_FILE_REC_SIZE {
+        fail invalid()
+    }
+    let needed = NUP_TOC_HDR_SIZE
+        + pkg_count * NUP_PKG_REC_SIZE
+        + dir_count * NUP_DIR_REC_SIZE
+        + file_count * NUP_FILE_REC_SIZE
+    if needed > toc_size || pool_offset < needed || pool_offset > toc_size ||
+        pool_size > toc_size - pool_offset || ((pool_offset - needed) % 4u64) != 0u64 {
+        fail invalid()
+    }
+    let child_count_total = (pool_offset - needed) / 4u64
+
+    let pos = NUP_TOC_HDR_SIZE
+    let packages = Vec.with_capacity<NupParsedPkg>(pkg_count)
+    for _i in 0u64..pkg_count {
+        let tid = std.bytes.load_u64_le(tb, pos)
+        let root_dir = std.bytes.load_u32_le(tb, pos + 8u64).to_u64()
+        let ver = std.bytes.load_u32_le(tb, pos + 20u64)
+        let ptype = tb[pos + 24u64]
+        if root_dir >= dir_count { fail invalid() }
+        packages.push(NupParsedPkg {
+            title_id: tid,
+            root_dir,
+            version: ver,
+            pkg_type: ptype,
+        })
+        pos += NUP_PKG_REC_SIZE
+    }
+
+    let dirs = Vec.with_capacity<NupParsedDir>(dir_count)
+    for _i in 0u64..dir_count {
+        let noff = std.bytes.load_u32_le(tb, pos).to_u64()
+        let nlen = std.bytes.load_u32_le(tb, pos + 4u64).to_u64()
+        let fc = std.bytes.load_u32_le(tb, pos + 8u64).to_u64()
+        let cc = std.bytes.load_u32_le(tb, pos + 12u64).to_u64()
+        if noff + nlen > pool_size || fc + cc > child_count_total { fail invalid() }
+        let name = std.text.from_utf8_slice(tb[pool_offset + noff..pool_offset + noff + nlen]) ?? fail invalid()
+        if !name.is_empty() && !safe_entry_name(name) { fail invalid() }
+        dirs.push(NupParsedDir { name: move name, first_child: fc, child_count: cc })
+        pos += NUP_DIR_REC_SIZE
+    }
+
+    let files = Vec.with_capacity<NupParsedFile>(file_count)
+    for _i in 0u64..file_count {
+        let noff = std.bytes.load_u32_le(tb, pos).to_u64()
+        let nlen = std.bytes.load_u32_le(tb, pos + 4u64).to_u64()
+        let fsz = std.bytes.load_u64_le(tb, pos + 8u64)
+        let eoff = std.bytes.load_u64_le(tb, pos + 16u64)
+        let esz = std.bytes.load_u64_le(tb, pos + 24u64)
+        let sha: [u8; 32] = [0u8; 32]
+        for k in 0u64..32u64 { sha[k] = tb[pos + 32u64 + k] }
+        let codec = tb[pos + 64u64]
+        let cflags = tb[pos + 65u64]
+        if noff + nlen > pool_size || codec > 1u8 || cflags != 0u8 { fail invalid() }
+        if fsz == 0u64 {
+            if eoff != 0u64 || esz != 0u64 { fail invalid() }
+        } else if esz == 0u64 || eoff < blob_offset || (eoff % 16u64) != 0u64 ||
+            eoff > file_size || esz > file_size - eoff {
+            fail invalid()
+        }
+        let name = std.text.from_utf8_slice(tb[pool_offset + noff..pool_offset + noff + nlen]) ?? fail invalid()
+        if !safe_entry_name(name) { fail invalid() }
+        files.push(NupParsedFile {
+            name: move name,
+            size: fsz,
+            extent_offset: eoff,
+            extent_size: esz,
+            sha256: sha,
+            codec,
+        })
+        pos += NUP_FILE_REC_SIZE
+    }
+
+    let children = Vec.with_capacity<u64>(child_count_total)
+    for ci in 0u64..child_count_total {
+        let ch = std.bytes.load_u32_le(tb, needed + ci * 4u64).to_u64()
+        if ch >= dir_count + file_count { fail invalid() }
+        children.push(ch)
+    }
+
+    NupParsed {
+        packages: move packages,
+        dirs: move dirs,
+        files: move files,
+        children: move children,
+    }
+}
+
+priv fn extract_or_verify_nup_file(
+    src: std.os.Fd,
+    f: NupParsedFile,
+    out_path: Option<str>,
+    mut m: Meter,
+    bus: Bus,
+    stage: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    let hasher = std.crypto.Sha256.new()
+    if f.size == 0u64 {
+        if !bytes_eq_32(hasher.finish(), f.sha256) { fail invalid() }
+        if out_path is .Some(p) {
+            let dst = std.sys.Fs.open(p, .CreateNew)?
+            std.sys.Fs.close_quiet(move dst)
+        }
+        return
+    }
+    let dst_opt: Option<std.os.Fd> = if out_path is .Some(p) {
+        .Some(std.sys.Fs.open(p, .CreateNew)?)
+    } else {
+        .None
+    }
+    defer {
+        match move dst_opt {
+            .Some(fd) => std.sys.Fs.close_quiet(move fd)
+            .None => {}
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(STREAM_CHUNK)
+    if f.codec == 0u8 {
+        if f.extent_size != f.size { fail invalid() }
+        let done = 0u64
+        while done < f.size {
+            guard(bus, m.id)?
+            buf.clear()
+            let take = std.num.min(f.size - done, STREAM_CHUNK)
+            read_exact_into(src, f.extent_offset + done, take, mut buf)?
+            hasher.update(buf.view_of())
+            if dst_opt is .Some(fd) { std.sys.Fs.write_all(fd, buf.view_of())? }
+            done += take
+            advance(mut m, bus, take, stage)?
+        }
+    } else {
+        let dec = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions {
+            max_out: f.size,
+            max_window: ZSTD_MAX_DECODE_WINDOW,
+            reject_large_window: false,
+        })
+        let pos = 0u64
+        let written = 0u64
+        while pos < f.extent_size {
+            guard(bus, m.id)?
+            buf.clear()
+            let take = std.num.min(f.extent_size - pos, STREAM_CHUNK)
+            read_exact_into(src, f.extent_offset + pos, take, mut buf)?
+            pos += take
+            let chunk = buf.view_of()
+            let at = 0u64
+            loop {
+                let pending = dec.take_pending(STREAM_CHUNK) catch {
+                    _ => fail invalid()
+                }
+                if !pending.is_empty() {
+                    hasher.update(pending)
+                    if dst_opt is .Some(fd) { std.sys.Fs.write_all(fd, pending)? }
+                    written += pending.len
+                    advance(mut m, bus, pending.len, stage)?
+                    continue
+                }
+                if at >= chunk.len { break }
+                let fed = dec.step(chunk[at..chunk.len]) catch {
+                    _ => fail invalid()
+                }
+                at += fed
+            }
+        }
+        let tail = Vec.new<u8>()
+        let _ = dec.finish(mut tail) catch {
+            _ => fail invalid()
+        }
+        if !tail.is_empty() {
+            hasher.update(tail.view_of())
+            if dst_opt is .Some(fd) { std.sys.Fs.write_all(fd, tail.view_of())? }
+            written += tail.len()
+            advance(mut m, bus, tail.len(), stage)?
+        }
+        if written != f.size { fail invalid() }
+    }
+    if !bytes_eq_32(hasher.finish(), f.sha256) {
+        fail Problem {
+            en: "NUP file SHA-256 mismatch for ${f.name}.",
+            zh: "NUP 文件 ${f.name} 的 SHA-256 校验失败",
+        }
+    }
+    if dst_opt is .Some(fd) { std.sys.Fs.sync(fd, .Ordered)? }
+}
+
+priv fn walk_nup_dir(
+    src: std.os.Fd,
+    parsed: NupParsed,
+    dir_idx: u64,
+    dest_dir: str,
+    depth: u64,
+    mut active_path: Vec<bool>,
+    mut m: Meter,
+    bus: Bus,
+    stage: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    if depth > NUP_MAX_DEPTH || active_path[dir_idx] { fail invalid() }
+    active_path[dir_idx] = true
+    let d = parsed.dirs[dir_idx]
+    let dcount = parsed.dirs.len()
+    for i in 0u64..d.child_count {
+        guard(bus, m.id)?
+        let ch = parsed.children[d.first_child + i]
+        if ch < dcount {
+            let sub_name = parsed.dirs[ch].name
+            if sub_name.is_empty() || !safe_entry_name(sub_name) { fail invalid() }
+            let sub_dest = join(dest_dir, sub_name)
+            std.sys.Fs.make_dir_all(sub_dest)?
+            walk_nup_dir(src, parsed, ch, sub_dest, depth + 1u64, mut active_path, mut m, bus, stage)?
+        } else {
+            let f = parsed.files[ch - dcount]
+            extract_or_verify_nup_file(src, f, .Some(join(dest_dir, f.name)), mut m, bus, stage)?
+        }
+    }
+    active_path[dir_idx] = false
+}
+
+pub fn verify_nup(j: Job, bus: Bus)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    let fd = std.sys.Fs.open(j.inputs[0u64], .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let fsz = std.sys.Fs.stat_fd(fd)?.len
+    let parsed = parse_nup_fd(fd, fsz)?
+    let total = 0u64
+    for f in parsed.files { total += f.size }
+    let m = Meter { id: j.id, total }
+    let stage = bus.language().text("Verifying", "校验中")
+    for f in parsed.files {
+        extract_or_verify_nup_file(fd, f, .None, mut m, bus, stage)?
+    }
+}
+
+pub fn op_unpack_nup(j: Job, dir: str, bus: Bus)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    let input = j.inputs[0u64]
+    let fd = std.sys.Fs.open(input, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let fsz = std.sys.Fs.stat_fd(fd)?.len
+    let parsed = parse_nup_fd(fd, fsz)?
+    let total = 0u64
+    for f in parsed.files { total += f.size }
+    let m = Meter { id: j.id, total }
+    let stage = bus.language().text("Extracting", "解包中")
+
+    let out_root = join(dir, stem(input))
+    std.sys.Fs.make_dir_all(out_root)?
+    let active_path = Vec.filled<bool>(parsed.dirs.len(), false)
+    if parsed.packages.len() == 1u64 && parsed.packages[0u64].pkg_type == 0u8 {
+        walk_nup_dir(fd, parsed, parsed.packages[0u64].root_dir, out_root, 0u64, mut active_path, mut m, bus, stage)?
+    } else {
+        for pi in 0u64..parsed.packages.len() {
+            let pkg = parsed.packages[pi]
+            let sub = if pkg.pkg_type == 0u8 {
+                join(out_root, "base")
+            } else if pkg.pkg_type == 1u8 {
+                join(join(out_root, "updates"), "${pkg.version}")
+            } else if pkg.pkg_type == 2u8 {
+                let tid_hex = std.text.ascii_upper_str(format_hex_u64(pkg.title_id))
+                join(join(out_root, "dlc"), tid_hex)
+            } else {
+                join(out_root, "package-$pi")
+            }
+            std.sys.Fs.make_dir_all(sub)?
+            walk_nup_dir(fd, parsed, pkg.root_dir, sub, 0u64, mut active_path, mut m, bus, stage)?
+        }
+    }
+}

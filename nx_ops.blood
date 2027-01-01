@@ -1,0 +1,1142 @@
+// Pure-Blood Switch container operations:
+//   - NCZ v1 compression & decompression (solid Zstd + NCZBLOCK random-access)
+//   - NSP <-> NSZ, XCI <-> XCZ, XCI <-> NSP
+//   - Multi-title merge (pack-nsp, pack-xci) & split (unpack)
+//   - Full container verification (NSP, NSZ, XCI, XCZ, NUP, NX)
+namespace blood_nx_batch
+
+const NCZ_BLOCK_MAGIC: str = "NCZBLOCK"
+const NCZ_SECTN_MAGIC: str = "NCZSECTN"
+const ZSTD_MAX_DECODE_WINDOW: u64 = 134217728u64
+const STREAM_CHUNK: u64 = 262144u64
+
+pub fn level_to_window_log(level: u64) -> u64 {
+    if level <= 1u64 { 12u64 }
+    else if level <= 3u64 { 15u64 }
+    else if level <= 6u64 { 17u64 }
+    else if level <= 10u64 { 19u64 }
+    else if level <= 14u64 { 20u64 }
+    else if level <= 18u64 { 22u64 }
+    else { 23u64 }
+}
+
+priv fn nca_expected_id_prefix(name: str) -> Option<[u8; 16]> {
+    let lower = std.text.ascii_lower_str(name)
+    let id = if lower.ends_with(".cnmt.nca") {
+        lower[0u64..lower.len() - 9u64].clone()
+    } else if lower.ends_with(".cnmt.ncz") {
+        lower[0u64..lower.len() - 9u64].clone()
+    } else if lower.ends_with(".nca") || lower.ends_with(".ncz") {
+        lower[0u64..lower.len() - 4u64].clone()
+    } else {
+        return .None
+    }
+    decode_hex_16(id)
+}
+
+priv fn sha256_matches_prefix16(digest: [u8; 32], expected: [u8; 16]) -> bool {
+    for i in 0u64..16u64 {
+        if digest[i] != expected[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_eq_32(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0u64..32u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn copy_range_to_fd(
+    src: std.os.Fd,
+    src_off: u64,
+    dst: std.os.Fd,
+    size: u64,
+    mut buf: std.bytes.Bytes,
+    mut m: Meter,
+    bus: Bus,
+    stage: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    let done = 0u64
+    while done < size {
+        guard(bus, m.id)?
+        buf.clear()
+        let n = std.num.min(size - done, IO_BUF_SIZE)
+        read_exact_into(src, src_off + done, n, mut buf)?
+        std.sys.Fs.write_all(dst, buf.view_of())?
+        done += n
+        advance(mut m, bus, n, stage)?
+    }
+}
+
+priv fn hash_prefix_fd(fd: std.os.Fd, off: u64, size: u64) -> (u32, [u8; 32])
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let hlen = std.num.min(size, 0x200u64)
+    if hlen == 0u64 {
+        return (0u32, std.crypto.sha256(""))
+    }
+    let slice = read_slice_exact(fd, off, hlen)?
+    (hlen.to_u32(), std.crypto.sha256(slice.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// NCZ v1 Compression (NCA -> NCZ)
+// ---------------------------------------------------------------------------
+
+priv fn sort_ncz_sections(mut secs: Vec<NczSectionDesc>) {
+    // Simple insertion sort (typically 1..16 sections per NCA).
+    let n = secs.len()
+    let i = 1u64
+    while i < n {
+        let cur = secs[i]
+        let j = i
+        while j > 0u64 && secs[j - 1u64].offset > cur.offset {
+            secs[j] = secs[j - 1u64]
+            j -= 1u64
+        }
+        secs[j] = cur
+        i += 1u64
+    }
+}
+
+priv fn build_ncz_plan(
+    fd: std.os.Fd,
+    nca_off: u64,
+    nca_size: u64,
+    nca: NcaInfo,
+) -> Option<Vec<NczSectionDesc>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if nca_size <= NCA_HEADER_SIZE || nca.content_type == 1u8 || !nca.has_ctr_key {
+        return .None
+    }
+    let raw_secs = Vec.new<NczSectionDesc>()
+    for sec in nca.sections {
+        if sec.is_sparse { return .None }
+        if sec.offset < NCA_HEADER_SIZE || sec.offset + sec.size > nca_size { continue }
+        if sec.crypto_type == 1u8 {
+            raw_secs.push(NczSectionDesc {
+                offset: sec.offset,
+                size: sec.size,
+                crypto_type: 1u64,
+                key: [0u8; 16],
+                ctr: [0u8; 16],
+            })
+        } else if sec.crypto_type == 3u8 || sec.crypto_type == 5u8 {
+            let ctr16: [u8; 16] = [0u8; 16]
+            for k in 0u64..8u64 { ctr16[k] = sec.ctr_hi[k] }
+            raw_secs.push(NczSectionDesc {
+                offset: sec.offset,
+                size: sec.size,
+                crypto_type: 3u64,
+                key: nca.ctr_key,
+                ctr: ctr16,
+            })
+        } else if sec.crypto_type == 4u8 || sec.crypto_type == 6u8 {
+            let expanded = expand_bktr_section(fd, nca_off, sec, nca.ctr_key) catch {
+                Problem { .. } => return .None
+                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+            }
+            for item in expanded { raw_secs.push(item) }
+        } else {
+            return .None
+        }
+    }
+    if raw_secs.is_empty() { return .None }
+    sort_ncz_sections(mut raw_secs)
+
+    // Cover every byte in [NCA_HEADER_SIZE, nca_size) contiguously, inserting raw
+    // unencrypted gap descriptors (crypto_type = 1) wherever needed.
+    let plan = Vec.new<NczSectionDesc>()
+    let cursor = NCA_HEADER_SIZE
+    for s in raw_secs {
+        if s.offset < cursor { return .None }
+        if s.offset > cursor {
+            plan.push(NczSectionDesc {
+                offset: cursor,
+                size: s.offset - cursor,
+                crypto_type: 1u64,
+                key: [0u8; 16],
+                ctr: [0u8; 16],
+            })
+        }
+        plan.push(s)
+        cursor = s.offset + s.size
+    }
+    if cursor < nca_size {
+        plan.push(NczSectionDesc {
+            offset: cursor,
+            size: nca_size - cursor,
+            crypto_type: 1u64,
+            key: [0u8; 16],
+            ctr: [0u8; 16],
+        })
+    }
+    .Some(move plan)
+}
+
+pub fn compress_nca_to_ncz_fd(
+    src: std.os.Fd,
+    nca_off: u64,
+    nca_size: u64,
+    plan: Vec<NczSectionDesc>,
+    dst: std.os.Fd,
+    level: u64,
+    mut m: Meter,
+    bus: Bus,
+    stage: str,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    // 1. Copy 0x4000-byte raw encrypted NCA header verbatim.
+    let hdr = read_slice_exact(src, nca_off, NCA_HEADER_SIZE)?
+    std.sys.Fs.write_all(dst, hdr.view_of())?
+    advance(mut m, bus, NCA_HEADER_SIZE, stage)?
+    let written = NCA_HEADER_SIZE
+
+    // 2. Write NCZSECTN header + section descriptors.
+    let sec_hdr = std.bytes.Bytes.with_capacity(16u64 + plan.len() * 64u64)
+    sec_hdr.push_str(NCZ_SECTN_MAGIC)
+    sec_hdr.push_u64_le(plan.len())
+    for s in plan {
+        sec_hdr.push_u64_le(s.offset)
+        sec_hdr.push_u64_le(s.size)
+        sec_hdr.push_u64_le(s.crypto_type)
+        sec_hdr.push_u64_le(0u64)
+        sec_hdr.push_bytes(s.key)
+        sec_hdr.push_bytes(s.ctr)
+    }
+    std.sys.Fs.write_all(dst, sec_hdr.view_of())?
+    written += sec_hdr.len()
+
+    // 3. Stream-decrypt each section and compress into one solid Zstd frame.
+    let opts = std.compress.zstd.EncodeOptions {
+        window_log: level_to_window_log(level),
+        checksum: true,
+        content_size: .Some(nca_size - NCA_HEADER_SIZE),
+    }
+    let enc = std.compress.zstd.Encoder.with_options(opts)
+    let in_buf = std.bytes.Bytes.with_capacity(STREAM_CHUNK)
+    let out_buf = Vec.with_capacity<u8>(STREAM_CHUNK + 65536u64)
+
+    for s in plan {
+        let aes = Aes128Key.new(s.key)
+        let ctr_hi: [u8; 8] = [0u8; 8]
+        for k in 0u64..8u64 { ctr_hi[k] = s.ctr[k] }
+        let done = 0u64
+        while done < s.size {
+            guard(bus, m.id)?
+            in_buf.clear()
+            let take = std.num.min(s.size - done, STREAM_CHUNK)
+            read_exact_into(src, nca_off + s.offset + done, take, mut in_buf)?
+            let chunk_vec = std.bytes.Bytes.into_vec(move in_buf)
+            if s.crypto_type == 3u64 || s.crypto_type == 4u64 {
+                aes128_ctr_xor(aes, ctr_hi, s.offset + done, mut chunk_vec[0u64..chunk_vec.len()])
+            }
+            out_buf.clear()
+            enc.push(chunk_vec.view_of(), mut out_buf)
+            if !out_buf.is_empty() {
+                std.sys.Fs.write_all(dst, out_buf.view_of())?
+                written += out_buf.len()
+            }
+            in_buf = std.bytes.Bytes.from_vec(move chunk_vec)
+            done += take
+            advance(mut m, bus, take, stage)?
+        }
+    }
+    out_buf.clear()
+    enc.finish(mut out_buf) catch {
+        _ => fail invalid()
+    }
+    if !out_buf.is_empty() {
+        std.sys.Fs.write_all(dst, out_buf.view_of())?
+        written += out_buf.len()
+    }
+    written
+}
+
+// ---------------------------------------------------------------------------
+// NCZ v1 Decompression & Verification (supports solid Zstd AND NCZBLOCK)
+// ---------------------------------------------------------------------------
+
+struct NczReencryptState {
+    sections: Vec<NczSectionDesc>
+    sec_idx: u64 = 0u64
+    nca_pos: u64 = NCA_HEADER_SIZE
+}
+
+priv fn reencrypt_and_emit(
+    mut state: NczReencryptState,
+    plain: [u8],
+    mut work: Vec<u8>,
+    mut hasher: std.crypto.Sha256,
+    dst: Option<std.os.Fd>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    work.clear()
+    work.reserve(plain.len)
+    for i in 0u64..plain.len { work.push(plain[i]) }
+    let pos = 0u64
+    while pos < work.len() {
+        while state.sec_idx < state.sections.len()
+            && state.nca_pos >= state.sections[state.sec_idx].offset + state.sections[state.sec_idx].size {
+            state.sec_idx += 1u64
+        }
+        if state.sec_idx >= state.sections.len() {
+            // Trailing plaintext beyond declared sections is emitted raw.
+            let rem = work.len() - pos
+            state.nca_pos += rem
+            break
+        }
+        let sec = state.sections[state.sec_idx]
+        if state.nca_pos < sec.offset {
+            let gap = std.num.min(sec.offset - state.nca_pos, work.len() - pos)
+            pos += gap
+            state.nca_pos += gap
+            continue
+        }
+        let take = std.num.min(sec.offset + sec.size - state.nca_pos, work.len() - pos)
+        if sec.crypto_type == 3u64 || sec.crypto_type == 4u64 {
+            let aes = Aes128Key.new(sec.key)
+            let ctr_hi: [u8; 8] = [0u8; 8]
+            for k in 0u64..8u64 { ctr_hi[k] = sec.ctr[k] }
+            aes128_ctr_xor(aes, ctr_hi, state.nca_pos, mut work[pos..pos + take])
+        }
+        pos += take
+        state.nca_pos += take
+    }
+    hasher.update(work.view_of())
+    if dst is .Some(out_fd) {
+        std.sys.Fs.write_all(out_fd, work.view_of())?
+    }
+}
+
+pub fn decompress_or_verify_ncz(
+    src: std.os.Fd,
+    ncz_off: u64,
+    ncz_size: u64,
+    entry_name: str,
+    out_path: Option<str>,
+    mut m: Meter,
+    bus: Bus,
+    stage: str,
+) -> (u64, [u8; 32]) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    if ncz_size < NCA_HEADER_SIZE + 16u64 { fail invalid() }
+    let dst: Option<std.os.Fd> = if out_path is .Some(p) {
+        .Some(std.sys.Fs.open(p, .CreateNew)?)
+    } else {
+        .None
+    }
+    defer {
+        match move dst {
+            .Some(out_fd) => std.sys.Fs.close_quiet(move out_fd)
+            .None => {}
+        }
+    }
+    let hasher = std.crypto.Sha256.new()
+
+    // 1. Copy & hash 0x4000 raw NCA header.
+    let hdr = read_slice_exact(src, ncz_off, NCA_HEADER_SIZE)?
+    hasher.update(hdr.view_of())
+    if dst is .Some(out_fd) {
+        std.sys.Fs.write_all(out_fd, hdr.view_of())?
+    }
+    advance(mut m, bus, NCA_HEADER_SIZE, stage)?
+
+    // 2. Parse NCZSECTN table.
+    let shdr = read_slice_exact(src, ncz_off + NCA_HEADER_SIZE, 16u64)?
+    if !std.bytes.starts_with(shdr.view_of(), NCZ_SECTN_MAGIC) { fail invalid() }
+    let sec_count = std.bytes.load_u64_le(shdr.view_of(), 8u64)
+    if sec_count == 0u64 || sec_count > 65536u64 { fail invalid() }
+    let table_bytes = sec_count * 64u64
+    let stream_rel = NCA_HEADER_SIZE + 16u64 + table_bytes
+    if stream_rel > ncz_size { fail invalid() }
+    let raw_secs = read_slice_exact(src, ncz_off + NCA_HEADER_SIZE + 16u64, table_bytes)?
+    let sb = raw_secs.view_of()
+    let sections = Vec.with_capacity<NczSectionDesc>(sec_count)
+    for i in 0u64..sec_count {
+        let p = i * 64u64
+        let key: [u8; 16] = [0u8; 16]
+        let ctr: [u8; 16] = [0u8; 16]
+        for k in 0u64..16u64 {
+            key[k] = sb[p + 32u64 + k]
+            ctr[k] = sb[p + 48u64 + k]
+        }
+        sections.push(NczSectionDesc {
+            offset: std.bytes.load_u64_le(sb, p),
+            size: std.bytes.load_u64_le(sb, p + 8u64),
+            crypto_type: std.bytes.load_u64_le(sb, p + 16u64),
+            key,
+            ctr,
+        })
+    }
+    sort_ncz_sections(mut sections)
+
+    let state = NczReencryptState { sections: move sections }
+    let work = Vec.with_capacity<u8>(STREAM_CHUNK)
+    let remaining = ncz_size - stream_rel
+    if remaining < 4u64 { fail invalid() }
+
+    // 3. Detect NCZBLOCK vs solid Zstd stream.
+    let peek_len = std.num.min(remaining, 8u64)
+    let peek = read_slice_exact(src, ncz_off + stream_rel, peek_len)?
+    if peek_len == 8u64 && std.bytes.starts_with(peek.view_of(), NCZ_BLOCK_MAGIC) {
+        if remaining < 24u64 { fail invalid() }
+        let bhdr = read_slice_exact(src, ncz_off + stream_rel, 24u64)?
+        let bb = bhdr.view_of()
+        let block_exp = bb[11u64].to_u64()
+        let num_blocks = std.bytes.load_u32_le(bb, 12u64).to_u64()
+        let decomp_size = std.bytes.load_u64_le(bb, 16u64)
+        if block_exp < 14u64 || block_exp > 26u64 || num_blocks == 0u64 || num_blocks > 4194304u64 {
+            fail invalid()
+        }
+        let block_size = 1u64 << block_exp
+        let sizes_off = stream_rel + 24u64
+        let sizes_len = num_blocks * 4u64
+        if sizes_off + sizes_len > ncz_size { fail invalid() }
+        let raw_sizes = read_slice_exact(src, ncz_off + sizes_off, sizes_len)?
+        let sz_bytes = raw_sizes.view_of()
+        let cur_off = sizes_off + sizes_len
+        let scratch = std.compress.zstd.DecompressScratch.new()
+        let comp_buf = std.bytes.Bytes.new()
+        let dec_buf = Vec.with_capacity<u8>(block_size)
+        let left_plain = decomp_size
+        for bi in 0u64..num_blocks {
+            guard(bus, m.id)?
+            let comp_sz = std.bytes.load_u32_le(sz_bytes, bi * 4u64).to_u64()
+            let expect_plain = std.num.min(block_size, left_plain)
+            if comp_sz == 0u64 || cur_off + comp_sz > ncz_size { fail invalid() }
+            comp_buf.clear()
+            read_exact_into(src, ncz_off + cur_off, comp_sz, mut comp_buf)?
+            cur_off += comp_sz
+            if comp_sz < expect_plain {
+                dec_buf.clear()
+                let got = std.compress.zstd.decompress_with_scratch_into(
+                    comp_buf.view_of(),
+                    expect_plain,
+                    mut scratch,
+                    mut dec_buf,
+                ) catch {
+                    _ => fail invalid()
+                }
+                if got != expect_plain { fail invalid() }
+                reencrypt_and_emit(mut state, dec_buf.view_of(), mut work, mut hasher, dst)?
+            } else {
+                reencrypt_and_emit(mut state, comp_buf.view_of(), mut work, mut hasher, dst)?
+            }
+            left_plain -= expect_plain
+            advance(mut m, bus, comp_sz, stage)?
+        }
+    } else {
+        // Solid Zstd stream.
+        let dec = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions {
+            max_out: std.u64.MAX,
+            max_window: ZSTD_MAX_DECODE_WINDOW,
+            reject_large_window: false,
+        })
+        let in_buf = std.bytes.Bytes.with_capacity(STREAM_CHUNK)
+        let pos = stream_rel
+        while pos < ncz_size {
+            guard(bus, m.id)?
+            in_buf.clear()
+            let take = std.num.min(ncz_size - pos, STREAM_CHUNK)
+            read_exact_into(src, ncz_off + pos, take, mut in_buf)?
+            pos += take
+            let chunk = in_buf.view_of()
+            let at = 0u64
+            loop {
+                let pending = dec.take_pending(STREAM_CHUNK) catch {
+                    _ => fail invalid()
+                }
+                if !pending.is_empty() {
+                    reencrypt_and_emit(mut state, pending, mut work, mut hasher, dst)?
+                    continue
+                }
+                if at >= chunk.len { break }
+                let fed = dec.step(chunk[at..chunk.len]) catch {
+                    _ => fail invalid()
+                }
+                at += fed
+            }
+            advance(mut m, bus, take, stage)?
+        }
+        let tail_out = Vec.new<u8>()
+        let _ = dec.finish(mut tail_out) catch {
+            _ => fail invalid()
+        }
+        if !tail_out.is_empty() {
+            reencrypt_and_emit(mut state, tail_out.view_of(), mut work, mut hasher, dst)?
+        }
+    }
+
+    let digest = hasher.finish()
+    if nca_expected_id_prefix(entry_name) is .Some(expected) {
+        if !sha256_matches_prefix16(digest, expected) {
+            fail Problem {
+                en: "SHA-256 verification failed for $entry_name.",
+                zh: "$entry_name 的 SHA-256 校验失败",
+            }
+        }
+    }
+    if dst is .Some(out_fd) { std.sys.Fs.sync(out_fd, .Ordered)? }
+    (state.nca_pos, digest)
+}
+
+// ---------------------------------------------------------------------------
+// Generic container builders (PFS0 NSP/NSZ & XCI/XCZ)
+// ---------------------------------------------------------------------------
+
+struct StagedPart {
+    name: str
+    path: str
+    size: u64
+    from_src: bool
+    src_path: str
+    src_offset: u64
+}
+
+priv fn write_pfs0_from_parts(
+    parts: Vec<StagedPart>,
+    out_path: str,
+    mut m: Meter,
+    bus: Bus,
+    stage: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    let names = Vec.with_capacity<str>(parts.len())
+    let sizes = Vec.with_capacity<u64>(parts.len())
+    for p in parts {
+        names.push(p.name.clone())
+        sizes.push(p.size)
+    }
+    let hdr = build_pfs0_header(names, sizes)
+    let dst = std.sys.Fs.open(out_path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move dst)
+    std.sys.Fs.write_all(dst, hdr.view_of())?
+    let buf = std.bytes.Bytes.with_capacity(IO_BUF_SIZE)
+    for p in parts {
+        let sp = if p.from_src { p.src_path } else { p.path }
+        let off = if p.from_src { p.src_offset } else { 0u64 }
+        let src = std.sys.Fs.open(sp, .Read)?
+        defer std.sys.Fs.close_quiet(move src)
+        copy_range_to_fd(src, off, dst, p.size, mut buf, mut m, bus, stage)?
+    }
+    std.sys.Fs.sync(dst, .Ordered)?
+}
+
+priv fn write_xci_from_parts(
+    parts: Vec<StagedPart>,
+    out_path: str,
+    mut m: Meter,
+    bus: Bus,
+    stage: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    let sec_items = Vec.with_capacity<Hfs0BuildItem>(parts.len())
+    let sec_data_size = 0u64
+    for p in parts {
+        let sp = if p.from_src { p.src_path } else { p.path }
+        let off = if p.from_src { p.src_offset } else { 0u64 }
+        let fd = std.sys.Fs.open(sp, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let (hsz, h) = hash_prefix_fd(fd, off, p.size)?
+        sec_items.push(Hfs0BuildItem { name: p.name.clone(), size: p.size, hash_size: hsz, hash: h })
+        sec_data_size += p.size
+    }
+    let sec_hdr = build_hfs0_header(sec_items, 0x200u64)
+    let sec_total = align_up(sec_hdr.len() + sec_data_size, 0x200u64)
+    let sec_pad = sec_total - (sec_hdr.len() + sec_data_size)
+
+    // Minimal empty update & normal partitions + populated secure partition.
+    let empty_items = Vec.new<Hfs0BuildItem>()
+    let empty_hfs = build_hfs0_header(empty_items, 0x200u64)
+    let empty_hash = std.crypto.sha256(empty_hfs.view_of())
+    let sec_hash = std.crypto.sha256(sec_hdr.view_of())
+
+    let root_items: Vec<Hfs0BuildItem> = [
+        Hfs0BuildItem {
+            name: "update",
+            size: empty_hfs.len(),
+            hash_size: empty_hfs.len().to_u32(),
+            hash: empty_hash,
+        },
+        Hfs0BuildItem {
+            name: "normal",
+            size: empty_hfs.len(),
+            hash_size: empty_hfs.len().to_u32(),
+            hash: empty_hash,
+        },
+        Hfs0BuildItem {
+            name: "secure",
+            size: sec_total,
+            hash_size: sec_hdr.len().to_u32(),
+            hash: sec_hash,
+        },
+    ]
+    let root_hdr = build_hfs0_header(root_items, 0x200u64)
+    let secure_start = XCI_ROOT_OFFSET + root_hdr.len() + empty_hfs.len() * 2u64
+    let total_size = secure_start + sec_total
+    let head = build_xci_head(total_size, root_hdr.view_of(), secure_start)
+
+    let dst = std.sys.Fs.open(out_path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move dst)
+    std.sys.Fs.write_all(dst, head.view_of())?
+    std.sys.Fs.write_all(dst, root_hdr.view_of())?
+    std.sys.Fs.write_all(dst, empty_hfs.view_of())?
+    std.sys.Fs.write_all(dst, empty_hfs.view_of())?
+    std.sys.Fs.write_all(dst, sec_hdr.view_of())?
+
+    let buf = std.bytes.Bytes.with_capacity(IO_BUF_SIZE)
+    for p in parts {
+        let sp = if p.from_src { p.src_path } else { p.path }
+        let off = if p.from_src { p.src_offset } else { 0u64 }
+        let src = std.sys.Fs.open(sp, .Read)?
+        defer std.sys.Fs.close_quiet(move src)
+        copy_range_to_fd(src, off, dst, p.size, mut buf, mut m, bus, stage)?
+    }
+    if sec_pad > 0u64 {
+        std.sys.Fs.write_all(dst, Vec.filled<u8>(sec_pad, 0u8).view_of())?
+    }
+    std.sys.Fs.sync(dst, .Ordered)?
+}
+
+// ---------------------------------------------------------------------------
+// Conversion: XCI -> NSP and NSP -> XCI
+// ---------------------------------------------------------------------------
+
+pub fn op_convert_container(j: Job, dir: str, bus: Bus)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    let input = j.inputs[0u64]
+    let fd = std.sys.Fs.open(input, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let file_size = std.sys.Fs.stat_fd(fd)?.len
+    let stage = bus.language().text("Converting", "转换中")
+    let out_name = expected_name(j)
+    let out_path = join(dir, out_name)
+
+    if j.tool.dest == "nsp" {
+        let xci = parse_xci_fd(fd, file_size)?
+        let total = 0u64
+        let parts = Vec.with_capacity<StagedPart>(xci.secure_entries.len())
+        for e in xci.secure_entries {
+            total += e.size
+            parts.push(StagedPart {
+                name: e.name.clone(),
+                path: "",
+                size: e.size,
+                from_src: true,
+                src_path: input.clone(),
+                src_offset: e.offset,
+            })
+        }
+        let m = Meter { id: j.id, total }
+        write_pfs0_from_parts(parts, out_path, mut m, bus, stage)?
+    } else {
+        let entries = parse_pfs0_fd(fd, 0u64, file_size)?
+        let total = 0u64
+        let parts = Vec.with_capacity<StagedPart>(entries.len())
+        for e in entries {
+            total += e.size
+            parts.push(StagedPart {
+                name: e.name.clone(),
+                path: "",
+                size: e.size,
+                from_src: true,
+                src_path: input.clone(),
+                src_offset: e.offset,
+            })
+        }
+        let m = Meter { id: j.id, total }
+        write_xci_from_parts(parts, out_path, mut m, bus, stage)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compression: NSP -> NSZ and XCI -> XCZ
+// ---------------------------------------------------------------------------
+
+pub fn op_compress_container(j: Job, dir: str, bus: Bus)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    let keys = require_keys_from(bus.key_search)?
+    let input = j.inputs[0u64]
+    let is_xci = j.tool.dest == "xcz"
+    let fd = std.sys.Fs.open(input, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let file_size = std.sys.Fs.stat_fd(fd)?.len
+    let entries = if is_xci {
+        parse_xci_fd(fd, file_size)?.secure_entries
+    } else {
+        parse_pfs0_fd(fd, 0u64, file_size)?
+    }
+    let tik_keys = collect_container_titlekeys(fd, entries, keys)?
+    let total = 0u64
+    for e in entries { total += e.size }
+    let m = Meter { id: j.id, total }
+    let stage = bus.language().text("Compressing", "压缩中")
+
+    let scratch_dir = join(dir, ".ncz-stage")
+    std.sys.Fs.create_dir_mode(scratch_dir, 448u32)?
+    defer { std.sys.Fs.remove_tree(scratch_dir) ?? () }
+
+    let parts = Vec.with_capacity<StagedPart>(entries.len())
+    let compressed_any = false
+    for idx in 0u64..entries.len() {
+        let e = entries[idx]
+        guard(bus, j.id)?
+        let lower = std.text.ascii_lower_str(e.name)
+        if lower.ends_with(".nca") && !lower.ends_with(".cnmt.nca") && e.size > NCA_HEADER_SIZE {
+            let hdr_raw = read_slice_exact(fd, e.offset, NCA_MAIN_HDR_LEN)?
+            let nca_opt = parse_nca_header(hdr_raw.view_of(), keys, tik_keys) catch {
+                Problem { .. } => {
+                    parts.push(StagedPart {
+                        name: e.name.clone(),
+                        path: "",
+                        size: e.size,
+                        from_src: true,
+                        src_path: input.clone(),
+                        src_offset: e.offset,
+                    })
+                    continue
+                }
+            }
+            if build_ncz_plan(fd, e.offset, e.size, nca_opt)? is .Some(plan) {
+                let ncz_name = "${e.name[0u64..e.name.len() - 4u64]}.ncz"
+                let ncz_tmp = join(scratch_dir, "part-$idx.ncz")
+                let out_fd = std.sys.Fs.open(ncz_tmp, .CreateNew)?
+                defer std.sys.Fs.close_quiet(move out_fd)
+                let written = compress_nca_to_ncz_fd(
+                    fd,
+                    e.offset,
+                    e.size,
+                    plan,
+                    out_fd,
+                    j.level,
+                    mut m,
+                    bus,
+                    stage,
+                )?
+                if written < e.size {
+                    compressed_any = true
+                    parts.push(StagedPart {
+                        name: move ncz_name,
+                        path: move ncz_tmp,
+                        size: written,
+                        from_src: false,
+                        src_path: "",
+                        src_offset: 0u64,
+                    })
+                    continue
+                }
+            }
+        }
+        parts.push(StagedPart {
+            name: e.name.clone(),
+            path: "",
+            size: e.size,
+            from_src: true,
+            src_path: input.clone(),
+            src_offset: e.offset,
+        })
+    }
+    if !compressed_any {
+        fail Problem {
+            en: "No compressible NCA sections were found in this container.",
+            zh: "此容器中未找到可压缩的 NCA 数据段",
+        }
+    }
+    let out_path = join(dir, expected_name(j))
+    let pack_meter = Meter { id: j.id, total }
+    if is_xci {
+        write_xci_from_parts(parts, out_path, mut pack_meter, bus, stage)?
+    } else {
+        write_pfs0_from_parts(parts, out_path, mut pack_meter, bus, stage)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decompression: NSZ -> NSP and XCZ -> XCI (keyless!)
+// ---------------------------------------------------------------------------
+
+pub fn op_decompress_container(j: Job, dir: str, bus: Bus)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    let input = j.inputs[0u64]
+    let is_xci = j.tool.dest == "xci"
+    let fd = std.sys.Fs.open(input, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let file_size = std.sys.Fs.stat_fd(fd)?.len
+    let entries = if is_xci {
+        parse_xci_fd(fd, file_size)?.secure_entries
+    } else {
+        parse_pfs0_fd(fd, 0u64, file_size)?
+    }
+    let total = 0u64
+    for e in entries { total += e.size }
+    let m = Meter { id: j.id, total }
+    let stage = bus.language().text("Decompressing", "解压中")
+
+    let scratch_dir = join(dir, ".nca-stage")
+    std.sys.Fs.create_dir_mode(scratch_dir, 448u32)?
+    defer { std.sys.Fs.remove_tree(scratch_dir) ?? () }
+
+    let parts = Vec.with_capacity<StagedPart>(entries.len())
+    for idx in 0u64..entries.len() {
+        let e = entries[idx]
+        guard(bus, j.id)?
+        let lower = std.text.ascii_lower_str(e.name)
+        if lower.ends_with(".ncz") {
+            let nca_name = "${e.name[0u64..e.name.len() - 4u64]}.nca"
+            let nca_tmp = join(scratch_dir, "part-$idx.nca")
+            let (out_len, _digest) = decompress_or_verify_ncz(
+                fd,
+                e.offset,
+                e.size,
+                nca_name,
+                .Some(nca_tmp.clone()),
+                mut m,
+                bus,
+                stage,
+            )?
+            parts.push(StagedPart {
+                name: move nca_name,
+                path: move nca_tmp,
+                size: out_len,
+                from_src: false,
+                src_path: "",
+                src_offset: 0u64,
+            })
+        } else {
+            parts.push(StagedPart {
+                name: e.name.clone(),
+                path: "",
+                size: e.size,
+                from_src: true,
+                src_path: input.clone(),
+                src_offset: e.offset,
+            })
+        }
+    }
+    let out_path = join(dir, expected_name(j))
+    let pack_meter = Meter { id: j.id, total }
+    if is_xci {
+        write_xci_from_parts(parts, out_path, mut pack_meter, bus, stage)?
+    } else {
+        write_pfs0_from_parts(parts, out_path, mut pack_meter, bus, stage)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-title merge (pack-nsp, pack-xci)
+// ---------------------------------------------------------------------------
+
+pub fn op_pack_container(j: Job, dir: str, bus: Bus)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    if j.inputs.len() < 2u64 {
+        fail Problem {
+            en: "Select the base with at least one update or DLC.",
+            zh: "请一起选择本体及至少一个更新或 DLC",
+        }
+    }
+    let maybe_keys = load_keys_from(bus.key_search)
+    let stage = bus.language().text("Merging", "合并中")
+    let seen = Set.new<str>()
+    let delta_ids = Set.new<str>()
+    let parts = Vec.new<StagedPart>()
+    let total = 0u64
+
+    // First pass: collect delta fragment content IDs from any readable CNMTs.
+    if maybe_keys is .Some(keys) {
+        for path in j.inputs {
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let fsz = std.sys.Fs.stat_fd(fd)?.len
+            let ext = suffix(path)
+            let entries = if ext == "xci" || ext == "xcz" {
+                parse_xci_fd(fd, fsz)?.secure_entries
+            } else {
+                parse_pfs0_fd(fd, 0u64, fsz)?
+            }
+            let tks = collect_container_titlekeys(fd, entries, keys)?
+            for e in entries {
+                if std.text.ascii_lower_str(e.name).ends_with(".cnmt.nca") {
+                    if parse_cnmt_nca(fd, e, keys, tks) is .Some(cnmt) {
+                        for c in cnmt.contents {
+                            if c.content_type == 6u8 {
+                                let _ = delta_ids.insert("${c.content_id}.nca")
+                                let _ = delta_ids.insert("${c.content_id}.ncz")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Second pass: gather deduplicated entries across all inputs.
+    for path in j.inputs {
+        guard(bus, j.id)?
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let fsz = std.sys.Fs.stat_fd(fd)?.len
+        let ext = suffix(path)
+        let entries = if ext == "xci" || ext == "xcz" {
+            parse_xci_fd(fd, fsz)?.secure_entries
+        } else {
+            parse_pfs0_fd(fd, 0u64, fsz)?
+        }
+        for e in entries {
+            let lower = std.text.ascii_lower_str(e.name)
+            if delta_ids.contains(lower) { continue }
+            if !seen.insert(lower) { continue }
+            total += e.size
+            parts.push(StagedPart {
+                name: e.name.clone(),
+                path: "",
+                size: e.size,
+                from_src: true,
+                src_path: path.clone(),
+                src_offset: e.offset,
+            })
+        }
+    }
+    if parts.is_empty() { fail invalid() }
+    let out_path = join(dir, expected_name(j))
+    let m = Meter { id: j.id, total }
+    if j.tool.dest == "xci" {
+        write_xci_from_parts(parts, out_path, mut m, bus, stage)?
+    } else {
+        write_pfs0_from_parts(parts, out_path, mut m, bus, stage)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Split multi-title container (unpack)
+// ---------------------------------------------------------------------------
+
+pub fn op_unpack_container(j: Job, dir: str, bus: Bus)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    let keys = require_keys_from(bus.key_search)?
+    let input = j.inputs[0u64]
+    let ext = suffix(input)
+    let is_xci = ext == "xci" || ext == "xcz"
+    let fd = std.sys.Fs.open(input, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let fsz = std.sys.Fs.stat_fd(fd)?.len
+    let entries = if is_xci {
+        parse_xci_fd(fd, fsz)?.secure_entries
+    } else {
+        parse_pfs0_fd(fd, 0u64, fsz)?
+    }
+    let tks = collect_container_titlekeys(fd, entries, keys)?
+    let by_name = Map.new<str, ContainerEntry>()
+    for e in entries {
+        by_name.insert(std.text.ascii_lower_str(e.name), e.clone())
+    }
+    let cnmts = Vec.new<CnmtInfo>()
+    for e in entries {
+        if std.text.ascii_lower_str(e.name).ends_with(".cnmt.nca") {
+            if parse_cnmt_nca(fd, e, keys, tks) is .Some(info) {
+                cnmts.push(move info)
+            }
+        }
+    }
+    if cnmts.len() < 2u64 {
+        fail Problem {
+            en: "This container holds fewer than two titles; nothing to split.",
+            zh: "该容器仅包含单个标题，无需拆解",
+        }
+    }
+    let stage = bus.language().text("Splitting", "拆解中")
+    let base_stem = stem(input)
+    for info in cnmts {
+        guard(bus, j.id)?
+        let parts = Vec.new<StagedPart>()
+        let has_ncz = false
+        let total = 0u64
+        let added = Set.new<str>()
+
+        // Include the CNMT NCA itself.
+        let cnmt_lower = std.text.ascii_lower_str(info.cnmt_nca_name)
+        if by_name.get_cloned(cnmt_lower) is .Some(ce) {
+            let _ = added.insert(cnmt_lower)
+            total += ce.size
+            parts.push(StagedPart {
+                name: ce.name.clone(),
+                path: "",
+                size: ce.size,
+                from_src: true,
+                src_path: input.clone(),
+                src_offset: ce.offset,
+            })
+        }
+
+        // Include all referenced NCAs / NCZs and any matching ticket + cert.
+        for c in info.contents {
+            let nca_key = "${c.content_id}.nca"
+            let ncz_key = "${c.content_id}.ncz"
+            let picked: Option<ContainerEntry> = if by_name.get_cloned(nca_key) is .Some(e) {
+                .Some(e)
+            } else if by_name.get_cloned(ncz_key) is .Some(e) {
+                has_ncz = true
+                .Some(e)
+            } else {
+                .None
+            }
+            if picked is .Some(pe) {
+                let pl = std.text.ascii_lower_str(pe.name)
+                if added.insert(pl) {
+                    total += pe.size
+                    parts.push(StagedPart {
+                        name: pe.name.clone(),
+                        path: "",
+                        size: pe.size,
+                        from_src: true,
+                        src_path: input.clone(),
+                        src_offset: pe.offset,
+                    })
+                }
+                // If NCA uses a rights_id, pull matching .tik and .cert.
+                if pe.size >= NCA_MAIN_HDR_LEN {
+                    let hdr_raw = read_slice_exact(fd, pe.offset, NCA_MAIN_HDR_LEN) catch {
+                        std.sys.IoError { .. } | Problem { .. } => continue
+                    }
+                    if (try parse_nca_header(hdr_raw.view_of(), keys, tks)) is .Ok(nca) {
+                        if nca.has_rights_id {
+                            for aux_ext in [".tik", ".cert"] {
+                                let aux_key = "${nca.rights_id}$aux_ext"
+                                if by_name.get_cloned(aux_key) is .Some(ae) {
+                                    if added.insert(aux_key) {
+                                        total += ae.size
+                                        parts.push(StagedPart {
+                                            name: ae.name.clone(),
+                                            path: "",
+                                            size: ae.size,
+                                            from_src: true,
+                                            src_path: input.clone(),
+                                            src_offset: ae.offset,
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let out_ext = if is_xci {
+            if has_ncz { "xcz" } else { "xci" }
+        } else {
+            if has_ncz { "nsz" } else { "nsp" }
+        }
+        let tid_hex = std.text.ascii_upper_str(format_hex_u64(info.title_id))
+        let out_file = join(dir, "$base_stem [$tid_hex][v${info.version}].$out_ext")
+        let m = Meter { id: j.id, total }
+        if is_xci {
+            write_xci_from_parts(parts, out_file, mut m, bus, stage)?
+        } else {
+            write_pfs0_from_parts(parts, out_file, mut m, bus, stage)?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Full Container Verification (NSP, NSZ, XCI, XCZ, NUP, NX)
+// ---------------------------------------------------------------------------
+
+priv fn verify_nca_entry(
+    fd: std.os.Fd,
+    e: ContainerEntry,
+    mut buf: std.bytes.Bytes,
+    mut m: Meter,
+    bus: Bus,
+    stage: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    let h = std.crypto.Sha256.new()
+    let done = 0u64
+    while done < e.size {
+        guard(bus, m.id)?
+        buf.clear()
+        let take = std.num.min(e.size - done, IO_BUF_SIZE)
+        read_exact_into(fd, e.offset + done, take, mut buf)?
+        h.update(buf.view_of())
+        done += take
+        advance(mut m, bus, take, stage)?
+    }
+    let digest = h.finish()
+    if nca_expected_id_prefix(e.name) is .Some(expected) {
+        if !sha256_matches_prefix16(digest, expected) {
+            fail Problem {
+                en: "SHA-256 mismatch for ${e.name}.",
+                zh: "${e.name} 的 SHA-256 校验失败",
+            }
+        }
+    }
+}
+
+pub fn op_verify_container(j: Job, bus: Bus)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    let input = j.inputs[0u64]
+    let ext = suffix(input)
+    if ext == "nup" {
+        verify_nup(j, bus)?
+        return
+    }
+    if ext == "nx" {
+        verify_nx(j, bus)?
+        return
+    }
+    let fd = std.sys.Fs.open(input, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let fsz = std.sys.Fs.stat_fd(fd)?.len
+    let stage = bus.language().text("Verifying", "校验中")
+
+    let entries = if ext == "xci" || ext == "xcz" {
+        let xci = parse_xci_fd(fd, fsz)?
+        // Verify root HFS0 header hash in XCI HEAD.
+        let root_hdr = read_slice_exact(fd, xci.root_offset, xci.root_header_size)?
+        if !bytes_eq_32(std.crypto.sha256(root_hdr.view_of()), xci.root_header_hash) {
+            fail Problem {
+                en: "XCI root partition header checksum mismatch.",
+                zh: "XCI 根分区头校验和错误",
+            }
+        }
+        // Verify HFS0 prefix hashes for every secure entry.
+        for e in xci.secure_entries {
+            if e.has_hash && e.hash_size > 0u32 {
+                let hlen = e.hash_size.to_u64()
+                if hlen > e.size { fail invalid() }
+                let pref = read_slice_exact(fd, e.offset, hlen)?
+                if !bytes_eq_32(std.crypto.sha256(pref.view_of()), e.hash) {
+                    fail Problem {
+                        en: "XCI HFS0 entry hash mismatch for ${e.name}.",
+                        zh: "XCI 分区文件 ${e.name} 哈希校验失败",
+                    }
+                }
+            }
+        }
+        xci.secure_entries
+    } else if ext == "nsp" || ext == "nsz" {
+        parse_pfs0_fd(fd, 0u64, fsz)?
+    } else {
+        fail invalid()
+    }
+
+    if entries.is_empty() { fail invalid() }
+    let total = 0u64
+    for e in entries { total += e.size }
+    let m = Meter { id: j.id, total }
+    let buf = std.bytes.Bytes.with_capacity(io_buf_cap(total))
+    for e in entries {
+        guard(bus, j.id)?
+        let lower = std.text.ascii_lower_str(e.name)
+        if lower.ends_with(".ncz") {
+            let _ = decompress_or_verify_ncz(fd, e.offset, e.size, e.name, .None, mut m, bus, stage)?
+        } else if lower.ends_with(".nca") {
+            verify_nca_entry(fd, e, mut buf, mut m, bus, stage)?
+        } else {
+            // Confirm remaining entries are readable in full.
+            let done = 0u64
+            while done < e.size {
+                guard(bus, j.id)?
+                buf.clear()
+                let take = std.num.min(e.size - done, IO_BUF_SIZE)
+                read_exact_into(fd, e.offset + done, take, mut buf)?
+                done += take
+                advance(mut m, bus, take, stage)?
+            }
+        }
+    }
+}

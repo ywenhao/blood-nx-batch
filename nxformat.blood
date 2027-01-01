@@ -1,0 +1,1232 @@
+// Pure-Blood NX (NXAR v0.2 / v0.3) archive packer, unpacker, and verifier.
+// Clean-room implementation following the MIT-licensed NX Binary Specification (v1.0.4).
+namespace blood_nx_batch
+
+const NX_PAGE_SIZE: u64 = 4096u64
+const NX_DATA_START: u64 = 8192u64
+const NX_HEADER_SIZE: u64 = 256u64
+const NX_CATALOG_HDR_SIZE: u64 = 128u64
+const NX_MEDIA_HDR_SIZE: u64 = 32u64
+const NX_MANIFEST_HDR_SIZE: u64 = 96u64
+const NX_CHECK_SIZE: u64 = 16384u64
+const NX_CHUNK_LOG2: u8 = 16u8
+const NX_CHUNK_SIZE: u64 = 65536u64
+const NX_ABSENT_U32: u32 = 0xFFFFFFFFu32
+const NX_EXT_SNAPSHOT_NATIVE_META: u32 = 0x00010005u32
+const NX_MAX_DEPTH: u64 = 256u64
+
+struct NxBuildEntry {
+    name: str
+    kind: u8
+    target: u32
+}
+
+struct NxBuildDir {
+    rel_path: str
+    entries: Vec<NxBuildEntry>
+}
+
+struct NxBuildFile {
+    rel_path: str
+    src_path: str
+    logical_size: u64
+    first_block_ref: u32 = 0u32
+    block_count: u32 = 0u32
+    sha256: [u8; 32] = [0u8; 32]
+}
+
+@derive(Copy)
+struct NxBlockDesc {
+    data_offset: u64
+    stored_size: u32
+    logical_size: u32
+    codec: u8
+    first_check: u32
+}
+
+struct NxIdentityNode {
+    kind: u8
+    path: str
+    size: u64
+    sha256: [u8; 32]
+}
+
+priv fn scan_nx_tree(
+    dir_path: str,
+    rel_prefix: str,
+    dir_idx: u32,
+    depth: u64,
+    mut dirs: Vec<NxBuildDir>,
+    mut files: Vec<NxBuildFile>,
+    mut total_bytes: u64,
+    mut npdm_path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if depth > NX_MAX_DEPTH {
+        fail Problem { en: "Folder nesting exceeds NX limit.", zh: "目录层级过深，超出 NX 限制" }
+    }
+    let raw_entries = std.sys.Fs.list(dir_path)?
+    let names = Vec.new<str>()
+    let is_dir_map = Map.new<str, bool>()
+    for e in raw_entries {
+        if e.kind is .Symlink || !safe_entry_name(e.name) { continue }
+        if e.kind is .Dir {
+            names.push(e.name.clone())
+            is_dir_map.insert(e.name.clone(), true)
+        } else if e.kind is .File {
+            names.push(e.name.clone())
+            is_dir_map.insert(e.name.clone(), false)
+        }
+    }
+    // NX spec §6: directory entries MUST be strictly sorted bytewise by UTF-8 name.
+    names.sort()
+
+    for name in names {
+        let is_dir = is_dir_map.lookup(name) ?? false
+        let child_rel = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix/$name" }
+        let full = join(dir_path, name)
+        if is_dir {
+            let sub_idx = dirs.len().to_u32()
+            dirs.push(NxBuildDir { rel_path: child_rel.clone(), entries: Vec.new<NxBuildEntry>() })
+            dirs[dir_idx.to_u64()].entries.push(NxBuildEntry {
+                name: name.clone(),
+                kind: 1u8,
+                target: sub_idx,
+            })
+            scan_nx_tree(full, child_rel, sub_idx, depth + 1u64, mut dirs, mut files, mut total_bytes, mut npdm_path)?
+        } else {
+            let fsz = std.sys.Fs.stat(full)?.len
+            if npdm_path.is_empty() && std.text.ascii_lower_str(name) == "main.npdm" {
+                npdm_path = full.clone()
+            }
+            let file_idx = files.len().to_u32()
+            files.push(NxBuildFile {
+                rel_path: move child_rel,
+                src_path: move full,
+                logical_size: fsz,
+            })
+            total_bytes += fsz
+            dirs[dir_idx.to_u64()].entries.push(NxBuildEntry {
+                name: name.clone(),
+                kind: 2u8,
+                target: file_idx,
+            })
+        }
+    }
+}
+
+priv fn sort_identity_nodes(mut nodes: Vec<NxIdentityNode>) {
+    // Insertion sort by UTF-8 relative path (root "" comes first).
+    let n = nodes.len()
+    let i = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && nodes[j - 1u64].path > nodes[j].path {
+            nodes.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+// Canonical NX snapshot identity v3 (SPEC §12).
+priv fn compute_nx_snapshot_identity(
+    platform: u8,
+    app_id: u64,
+    prog_id: u64,
+    snap_type: u8,
+    version: u32,
+    dirs: Vec<NxBuildDir>,
+    files: Vec<NxBuildFile>,
+) -> [u8; 32] {
+    let nodes = Vec.with_capacity<NxIdentityNode>(dirs.len() + files.len())
+    for d in dirs {
+        nodes.push(NxIdentityNode {
+            kind: 1u8,
+            path: d.rel_path.clone(),
+            size: 0u64,
+            sha256: [0u8; 32],
+        })
+    }
+    for f in files {
+        nodes.push(NxIdentityNode {
+            kind: 2u8,
+            path: f.rel_path.clone(),
+            size: f.logical_size,
+            sha256: f.sha256,
+        })
+    }
+    sort_identity_nodes(mut nodes)
+
+    let h = std.crypto.Sha256.new()
+    let pre = std.bytes.Bytes.with_capacity(64u64)
+    pre.push_str("NX-SNAPSHOT-ID")
+    pre.push_byte(0u8)
+    pre.push_u16_le(3u16)
+    pre.push_byte(platform)
+    pre.push_u64_le(app_id)
+    pre.push_u64_le(prog_id)
+    pre.push_byte(snap_type)
+    pre.push_u32_le(version)
+    for _k in 0u64..16u64 { pre.push_byte(0u8) }
+    pre.push_u32_le(nodes.len().to_u32())
+    h.update(pre.view_of())
+
+    let rec = std.bytes.Bytes.new()
+    for node in nodes {
+        rec.clear()
+        rec.push_byte(node.kind)
+        rec.push_u32_le(node.path.len().to_u32())
+        rec.push_str(node.path)
+        if node.kind == 2u8 {
+            rec.push_u64_le(node.size)
+            rec.push_bytes(node.sha256)
+        }
+        h.update(rec.view_of())
+    }
+    h.finish()
+}
+
+priv fn push_zeros(mut b: std.bytes.Bytes, count: u64) {
+    for _i in 0u64..count { b.push_byte(0u8) }
+}
+
+priv fn build_nx_header_page(
+    archive_size: u64,
+    catalog_offset: u64,
+    catalog_size: u64,
+    media_offset: u64,
+    media_size: u64,
+    data_offset: u64,
+    data_size: u64,
+    manifest_offset: u64,
+    manifest_size: u64,
+    block_index_offset: u64,
+    block_count: u64,
+    integrity_offset: u64,
+    integrity_size: u64,
+    catalog_sha: [u8; 32],
+    manifest_sha: [u8; 32],
+    index_sha: [u8; 32],
+) -> std.bytes.Bytes {
+    let h = std.bytes.Bytes.with_capacity(NX_PAGE_SIZE)
+    h.push_str("NXAR")
+    h.push_u16_le(0u16)
+    h.push_u16_le(2u16)
+    h.push_u32_le(NX_HEADER_SIZE.to_u32())
+    h.push_u16_le(1u16)
+    h.push_u16_le(0u16)
+    h.push_u64_le(archive_size)
+    h.push_u64_le(catalog_offset)
+    h.push_u64_le(catalog_size)
+    h.push_u64_le(media_offset)
+    h.push_u64_le(media_size)
+    h.push_u64_le(data_offset)
+    h.push_u64_le(data_size)
+    h.push_u64_le(manifest_offset)
+    h.push_u64_le(manifest_size)
+    h.push_u64_le(block_index_offset)
+    h.push_u64_le(block_count)
+    h.push_u64_le(integrity_offset)
+    h.push_u64_le(integrity_size)
+    h.push_bytes(catalog_sha)
+    h.push_bytes(manifest_sha)
+    h.push_bytes(index_sha)
+    h.push_u64_le(0u64)
+    h.push_u32_le(NX_CHECK_SIZE.to_u32())
+    push_zeros(mut h, 24u64)
+    let crc = crc32c(h.view_of())
+    h.push_u32_le(crc)
+    push_zeros(mut h, NX_PAGE_SIZE - NX_HEADER_SIZE)
+    h
+}
+
+pub fn op_pack_nx(j: Job, dir: str, bus: Bus)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    let source = j.inputs[0u64]
+    let folder_name = base(source)
+    // If given an OunceCake dump root (base/exefs + base/romfs), pack base/ directly.
+    let scan_root = if (try std.sys.Fs.stat(join(source, "exefs"))) is .Ok(_) {
+        source
+    } else if (try std.sys.Fs.stat(join(source, "base"))) is .Ok(info) {
+        if info.kind is .Dir { join(source, "base") } else { source }
+    } else {
+        source
+    }
+    let dirs = Vec.new<NxBuildDir>()
+    let files = Vec.new<NxBuildFile>()
+    let total_bytes = 0u64
+    let npdm_path = ""
+    dirs.push(NxBuildDir { rel_path: "", entries: Vec.new<NxBuildEntry>() })
+    scan_nx_tree(scan_root, "", 0u32, 0u64, mut dirs, mut files, mut total_bytes, mut npdm_path)?
+
+    if npdm_path.is_empty() {
+        fail Problem {
+            en: "Missing exefs/main.npdm to identify the program ID for NX packaging.",
+            zh: "缺少 exefs/main.npdm，无法识别程序 ID 以打包 NX 归档",
+        }
+    }
+    let npdm_bytes = std.sys.Fs.read(npdm_path)?
+    let prog_id = parse_npdm_program_id(npdm_bytes.view_of()) ?? fail Problem {
+        en: "Invalid main.npdm: could not read program ID.",
+        zh: "main.npdm 无效，无法读取程序 ID",
+    }
+    let app_id = prog_id & 0xFFFFFFFFFFFFE000u64
+    let eff_app_id = if app_id == 0u64 { prog_id } else { app_id }
+
+    let tid_hex = std.text.ascii_upper_str(format_hex_u64(eff_app_id))
+    let out_path = join(dir, "$folder_name [$tid_hex][v0].nx")
+    let dst = std.sys.Fs.open(out_path, .ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move dst)
+
+    // Reserve header pages A (0..4096) and B (4096..8192).
+    let zero_page = Vec.filled<u8>(NX_PAGE_SIZE, 0u8)
+    std.sys.Fs.write_all(dst, zero_page.view_of())?
+    std.sys.Fs.write_all(dst, zero_page.view_of())?
+
+    // Stream file chunks into 16-byte aligned Data region with block deduplication & Zstd frames.
+    let stage = bus.language().text("Packaging", "打包中")
+    let m = Meter { id: j.id, total: total_bytes }
+    let blocks = Vec.new<NxBlockDesc>()
+    let block_refs = Vec.new<u32>()
+    let checks = Vec.new<u32>()
+    let dedup = Map.new<str, u32>()
+    let cur_off = NX_DATA_START
+    let pad16: [u8; 16] = [0u8; 16]
+    let chunk_buf = std.bytes.Bytes.with_capacity(NX_CHUNK_SIZE)
+    let zstd_scratch = std.compress.zstd.CompressScratch.new()
+    let zstd_out = Vec.with_capacity<u8>(NX_CHUNK_SIZE + 4096u64)
+    let zstd_wlog = std.num.min(level_to_window_log(j.level), 20u64)
+
+    for fi in 0u64..files.len() {
+        guard(bus, j.id)?
+        let fsz = files[fi].logical_size
+        files[fi].first_block_ref = block_refs.len().to_u32()
+        if fsz == 0u64 {
+            files[fi].sha256 = std.crypto.sha256("")
+            files[fi].block_count = 0u32
+            continue
+        }
+        let src = std.sys.Fs.open(files[fi].src_path, .Read)?
+        defer std.sys.Fs.close_quiet(move src)
+        let file_hasher = std.crypto.Sha256.new()
+        let done = 0u64
+        let bcnt = 0u32
+        while done < fsz {
+            guard(bus, j.id)?
+            chunk_buf.clear()
+            let take = std.num.min(fsz - done, NX_CHUNK_SIZE)
+            read_exact_into(src, done, take, mut chunk_buf)?
+            let slice = chunk_buf.view_of()
+            file_hasher.update(slice)
+            let chunk_sha = std.crypto.sha256(slice)
+            let dedup_key = "${take}:${std.enc.hex_str(chunk_sha)}"
+            if dedup.lookup(dedup_key) is .Some(existing_id) {
+                block_refs.push(existing_id)
+            } else {
+                let aligned = align_up(cur_off, 16u64)
+                if aligned > cur_off {
+                    std.sys.Fs.write_all(dst, pad16[0u64..aligned - cur_off])?
+                    cur_off = aligned
+                }
+                let first_check = checks.len().to_u32()
+                let cpos = 0u64
+                while cpos < take {
+                    let cend = std.num.min(cpos + NX_CHECK_SIZE, take)
+                    checks.push(crc32c(slice[cpos..cend]))
+                    cpos = cend
+                }
+                zstd_out.clear()
+                let zlen = std.compress.zstd.compress_options_with_scratch_into(
+                    slice,
+                    std.compress.zstd.EncodeOptions {
+                        window_log: zstd_wlog,
+                        checksum: false,
+                        content_size: .Some(take),
+                    },
+                    mut zstd_scratch,
+                    mut zstd_out,
+                )
+                let (stored, codec) = if zlen > 0u64 && zlen < take {
+                    std.sys.Fs.write_all(dst, zstd_out.view_of())?
+                    (zlen.to_u32(), 1u8)
+                } else {
+                    std.sys.Fs.write_all(dst, slice)?
+                    (take.to_u32(), 0u8)
+                }
+                let bid = blocks.len().to_u32()
+                blocks.push(NxBlockDesc {
+                    data_offset: cur_off,
+                    stored_size: stored,
+                    logical_size: take.to_u32(),
+                    codec,
+                    first_check,
+                })
+                dedup.insert(move dedup_key, bid)
+                block_refs.push(bid)
+                cur_off += stored.to_u64()
+            }
+            bcnt += 1u32
+            done += take
+            advance(mut m, bus, take, stage)?
+        }
+        files[fi].sha256 = file_hasher.finish()
+        files[fi].block_count = bcnt
+    }
+
+    let data_offset = if blocks.is_empty() { 0u64 } else { NX_DATA_START }
+    let data_size = if blocks.is_empty() { 0u64 } else { cur_off - NX_DATA_START }
+
+    // 1. Media region (NXMD): store NPDM (media_type = 3).
+    let media_pad = align_up(cur_off, 16u64) - cur_off
+    if media_pad > 0u64 {
+        std.sys.Fs.write_all(dst, pad16[0u64..media_pad])?
+        cur_off += media_pad
+    }
+    let media_offset = cur_off
+    let payload_area = align_up(NX_MEDIA_HDR_SIZE + 64u64, 16u64)
+    let media_total = payload_area + npdm_bytes.len()
+    let media_buf = std.bytes.Bytes.with_capacity(media_total)
+    media_buf.push_str("NXMD")
+    media_buf.push_u16_le(1u16)
+    media_buf.push_u16_le(NX_MEDIA_HDR_SIZE.to_u16())
+    media_buf.push_u64_le(media_total)
+    media_buf.push_u32_le(1u32)
+    media_buf.push_u16_le(64u16)
+    media_buf.push_u16_le(0u16)
+    media_buf.push_u32_le(NX_MEDIA_HDR_SIZE.to_u32())
+    media_buf.push_u32_le(payload_area.to_u32())
+    // NxMediaRecord (64 bytes): media_type = 3 (NPDM), codec = 0 (RAW).
+    media_buf.push_u16_le(3u16)
+    media_buf.push_byte(0u8)
+    media_buf.push_byte(0u8)
+    media_buf.push_u64_le(npdm_bytes.len())
+    media_buf.push_u64_le(npdm_bytes.len())
+    media_buf.push_u64_le(payload_area)
+    media_buf.push_bytes(std.crypto.sha256(npdm_bytes.view_of()))
+    media_buf.push_u32_le(0u32)
+    push_zeros(mut media_buf, payload_area - (NX_MEDIA_HDR_SIZE + 64u64))
+    media_buf.push_bytes(npdm_bytes.view_of())
+    std.sys.Fs.write_all(dst, media_buf.view_of())?
+    let media_size = media_buf.len()
+    cur_off += media_size
+
+    // 2. Catalog (NXCT): 1 application, 1 program, 1 base snapshot, 1 required NXNM extension.
+    let cat_pad = align_up(cur_off, 16u64) - cur_off
+    if cat_pad > 0u64 {
+        std.sys.Fs.write_all(dst, pad16[0u64..cat_pad])?
+        cur_off += cat_pad
+    }
+    let catalog_offset = cur_off
+    let snap_id = compute_nx_snapshot_identity(1u8, eff_app_id, prog_id, 0u8, 0u32, dirs, files)
+
+    // Extension 0x00010005 (NXNM): 16B header + 16B row = 32 bytes.
+    let nxnm = std.bytes.Bytes.with_capacity(32u64)
+    nxnm.push_str("NXNM")
+    nxnm.push_u16_le(1u16)
+    nxnm.push_u16_le(16u16)
+    nxnm.push_u32_le(1u32)
+    nxnm.push_u32_le(0u32)
+    nxnm.push_u32_le(0u32)
+    nxnm.push_u32_le(0u32)
+    nxnm.push_u32_le(0u32)
+    nxnm.push_u32_le(0u32)
+
+    let app_off = NX_CATALOG_HDR_SIZE
+    let prog_off = app_off + 80u64
+    let snap_off = prog_off + 64u64
+    let ext_off = snap_off + 120u64
+    let str_pool_off = ext_off + 32u64
+    let ext_data_off = align_up(str_pool_off, 8u64)
+    let catalog_size = ext_data_off + nxnm.len()
+
+    let cat = std.bytes.Bytes.with_capacity(catalog_size)
+    // NxCatalogHeader (128 bytes).
+    cat.push_str("NXCT")
+    cat.push_u16_le(1u16)
+    cat.push_u16_le(NX_CATALOG_HDR_SIZE.to_u16())
+    cat.push_u64_le(catalog_size)
+    cat.push_u32_le(0u32)
+    cat.push_u32_le(1u32)
+    cat.push_u32_le(1u32)
+    cat.push_u32_le(1u32)
+    cat.push_u32_le(0u32)
+    cat.push_u32_le(0u32)
+    cat.push_u32_le(1u32)
+    cat.push_u32_le(0u32)
+    cat.push_u64_le(app_off)
+    cat.push_u64_le(prog_off)
+    cat.push_u64_le(snap_off)
+    cat.push_u64_le(0u64)
+    cat.push_u64_le(0u64)
+    cat.push_u64_le(ext_off)
+    cat.push_u64_le(str_pool_off)
+    cat.push_u64_le(0u64)
+    push_zeros(mut cat, 16u64)
+
+    // NxApplication (80 bytes).
+    cat.push_u64_le(eff_app_id)
+    cat.push_byte(1u8)
+    cat.push_byte(1u8)
+    cat.push_u16_le(0u16)
+    cat.push_u32_le(0u32)
+    cat.push_u32_le(1u32)
+    cat.push_u32_le(0u32)
+    cat.push_u32_le(1u32)
+    cat.push_u32_le(NX_ABSENT_U32)
+    cat.push_u32_le(0u32)
+    cat.push_u32_le(NX_ABSENT_U32)
+    cat.push_u32_le(0u32)
+    cat.push_u32_le(NX_ABSENT_U32)
+    cat.push_u32_le(0u32)
+    cat.push_u32_le(0u32)
+    cat.push_u32_le(NX_ABSENT_U32)
+    cat.push_u32_le(0u32)
+    cat.push_u32_le(0u32)
+    cat.push_u32_le(NX_ABSENT_U32)
+    push_zeros(mut cat, 8u64)
+
+    // NxProgram (64 bytes).
+    cat.push_u64_le(prog_id)
+    cat.push_u32_le(0u32)
+    cat.push_byte(0u8)
+    cat.push_byte(0u8)
+    cat.push_u16_le(0u16)
+    push_zeros(mut cat, 16u64)
+    cat.push_u32_le(0u32)
+    cat.push_u32_le(1u32)
+    cat.push_u32_le(NX_ABSENT_U32)
+    cat.push_u32_le(0u32)
+    push_zeros(mut cat, 16u64)
+
+    // NxSnapshot (120 bytes).
+    cat.push_u32_le(0u32)
+    cat.push_byte(0u8)
+    cat.push_byte(0u8)
+    cat.push_u16_le(0u16)
+    cat.push_u32_le(0u32)
+    cat.push_u32_le(0u32)
+    cat.push_u64_le(total_bytes)
+    cat.push_u32_le(NX_ABSENT_U32)
+    cat.push_u32_le(0u32)
+    push_zeros(mut cat, 16u64)
+    cat.push_u32_le(0u32)
+    cat.push_u32_le(0u32)
+    cat.push_bytes(snap_id)
+    push_zeros(mut cat, 32u64)
+
+    // NxExtension (32 bytes): 0x00010005, required (flags=1), application owner (1, 0).
+    cat.push_u32_le(NX_EXT_SNAPSHOT_NATIVE_META)
+    cat.push_u32_le(1u32)
+    cat.push_u16_le(1u16)
+    cat.push_u16_le(0u16)
+    cat.push_u32_le(0u32)
+    cat.push_u64_le(ext_data_off)
+    cat.push_u64_le(nxnm.len())
+    cat.push_bytes(nxnm.view_of())
+
+    let catalog_sha = std.crypto.sha256(cat.view_of())
+    std.sys.Fs.write_all(dst, cat.view_of())?
+    cur_off += catalog_size
+
+    // 3. Manifest (NXMF).
+    let man_pad = align_up(cur_off, 16u64) - cur_off
+    if man_pad > 0u64 {
+        std.sys.Fs.write_all(dst, pad16[0u64..man_pad])?
+        cur_off += man_pad
+    }
+    let manifest_offset = cur_off
+    let total_entries = 0u64
+    for d in dirs { total_entries += d.entries.len() }
+
+    let dir_tbl_off = NX_MANIFEST_HDR_SIZE
+    let mut_cursor = dir_tbl_off + dirs.len() * 16u64
+    let file_tbl_off = if files.is_empty() { 0u64 } else {
+        let off = align_up(mut_cursor, 8u64)
+        mut_cursor = off + files.len() * 64u64
+        off
+    }
+    let ent_tbl_off = if total_entries == 0u64 { 0u64 } else {
+        let off = align_up(mut_cursor, 8u64)
+        mut_cursor = off + total_entries * 24u64
+        off
+    }
+    let bref_tbl_off = if block_refs.is_empty() { 0u64 } else {
+        let off = align_up(mut_cursor, 4u64)
+        mut_cursor = off + block_refs.len() * 4u64
+        off
+    }
+    let path_pool_off = align_up(mut_cursor, 8u64)
+
+    let path_pool = std.bytes.Bytes.new()
+    let entry_name_offs = Vec.with_capacity<u64>(total_entries)
+    for d in dirs {
+        for e in d.entries {
+            entry_name_offs.push(path_pool_off + path_pool.len())
+            path_pool.push_str(e.name)
+        }
+    }
+    let manifest_size = path_pool_off + path_pool.len()
+
+    let man = std.bytes.Bytes.with_capacity(manifest_size)
+    // NxManifestHeader (96 bytes).
+    man.push_str("NXMF")
+    man.push_u16_le(1u16)
+    man.push_u16_le(NX_MANIFEST_HDR_SIZE.to_u16())
+    man.push_u64_le(manifest_size)
+    man.push_u32_le(dirs.len().to_u32())
+    man.push_u32_le(files.len().to_u32())
+    man.push_u32_le(total_entries.to_u32())
+    man.push_u32_le(block_refs.len().to_u32())
+    man.push_u64_le(dir_tbl_off)
+    man.push_u64_le(file_tbl_off)
+    man.push_u64_le(ent_tbl_off)
+    man.push_u64_le(bref_tbl_off)
+    man.push_u64_le(path_pool_off)
+    man.push_u64_le(path_pool.len())
+    push_zeros(mut man, 16u64)
+
+    // NxDirectory table (16 bytes each).
+    let cur_ent = 0u32
+    for d in dirs {
+        man.push_u32_le(cur_ent)
+        man.push_u32_le(d.entries.len().to_u32())
+        man.push_u32_le(0u32)
+        man.push_u32_le(0u32)
+        cur_ent += d.entries.len().to_u32()
+    }
+    // NxFile table (64 bytes each).
+    if !files.is_empty() {
+        push_zeros(mut man, file_tbl_off - man.len())
+        for f in files {
+            man.push_u64_le(f.logical_size)
+            man.push_u32_le(f.first_block_ref)
+            man.push_u32_le(f.block_count)
+            man.push_byte(NX_CHUNK_LOG2)
+            man.push_byte(0u8)
+            man.push_u16_le(0u16)
+            man.push_bytes(f.sha256)
+            push_zeros(mut man, 12u64)
+        }
+    }
+    // NxDirectoryEntry table (24 bytes each).
+    if total_entries > 0u64 {
+        push_zeros(mut man, ent_tbl_off - man.len())
+        let flat_i = 0u64
+        for d in dirs {
+            for e in d.entries {
+                man.push_u64_le(entry_name_offs[flat_i])
+                man.push_u32_le(e.name.len().to_u32())
+                man.push_u32_le(e.target)
+                man.push_byte(e.kind)
+                man.push_byte(0u8)
+                man.push_u16_le(0u16)
+                man.push_u32_le(0u32)
+                flat_i += 1u64
+            }
+        }
+    }
+    // NxBlockReference table (4 bytes each).
+    if !block_refs.is_empty() {
+        push_zeros(mut man, bref_tbl_off - man.len())
+        for bid in block_refs { man.push_u32_le(bid) }
+    }
+    // Path pool.
+    push_zeros(mut man, path_pool_off - man.len())
+    man.push_bytes(path_pool.view_of())
+
+    let manifest_sha = std.crypto.sha256(man.view_of())
+    std.sys.Fs.write_all(dst, man.view_of())?
+    cur_off += manifest_size
+
+    // 4. Hot block index + Integrity table.
+    let block_index_offset = 0u64
+    let integrity_offset = 0u64
+    let integrity_size = 0u64
+    let idx_hasher = std.crypto.Sha256.new()
+    if !blocks.is_empty() {
+        let bpad = align_up(cur_off, 16u64) - cur_off
+        if bpad > 0u64 {
+            std.sys.Fs.write_all(dst, pad16[0u64..bpad])?
+            cur_off += bpad
+        }
+        block_index_offset = cur_off
+        let bidx = std.bytes.Bytes.with_capacity(blocks.len() * 24u64)
+        for blk in blocks {
+            bidx.push_u64_le(blk.data_offset)
+            bidx.push_u32_le(blk.stored_size)
+            bidx.push_u32_le(blk.logical_size)
+            bidx.push_byte(blk.codec)
+            bidx.push_byte(0u8)
+            bidx.push_u16_le(0u16)
+            bidx.push_u32_le(blk.first_check)
+        }
+        idx_hasher.update(bidx.view_of())
+        std.sys.Fs.write_all(dst, bidx.view_of())?
+        cur_off += bidx.len()
+
+        let ipad = align_up(cur_off, 16u64) - cur_off
+        if ipad > 0u64 {
+            std.sys.Fs.write_all(dst, pad16[0u64..ipad])?
+            cur_off += ipad
+        }
+        integrity_offset = cur_off
+        let itbl = std.bytes.Bytes.with_capacity(checks.len() * 4u64)
+        for c in checks { itbl.push_u32_le(c) }
+        idx_hasher.update(itbl.view_of())
+        std.sys.Fs.write_all(dst, itbl.view_of())?
+        integrity_size = itbl.len()
+        cur_off += integrity_size
+    }
+    let index_sha = idx_hasher.finish()
+    let archive_size = cur_off
+
+    // Write identical header pages to Slot A (0) and Slot B (4096).
+    let page = build_nx_header_page(
+        archive_size,
+        catalog_offset,
+        catalog_size,
+        media_offset,
+        media_size,
+        data_offset,
+        data_size,
+        manifest_offset,
+        manifest_size,
+        block_index_offset,
+        blocks.len(),
+        integrity_offset,
+        integrity_size,
+        catalog_sha,
+        manifest_sha,
+        index_sha,
+    )
+    write_at(dst, 0u64, page.view_of())?
+    write_at(dst, NX_PAGE_SIZE, page.view_of())?
+    std.sys.Fs.sync(dst, .Ordered)?
+}
+
+// ---------------------------------------------------------------------------
+// NX (NXAR v0.2 / v0.3) Reader, Verifier, and Unpacker
+// ---------------------------------------------------------------------------
+
+struct NxParsedHeader {
+    archive_size: u64
+    catalog_offset: u64
+    catalog_size: u64
+    media_offset: u64
+    media_size: u64
+    data_offset: u64
+    data_size: u64
+    manifest_offset: u64
+    manifest_size: u64
+    block_index_offset: u64
+    block_count: u64
+    integrity_offset: u64
+    integrity_size: u64
+    catalog_sha: [u8; 32]
+    manifest_sha: [u8; 32]
+    index_sha: [u8; 32]
+    generation: u64
+    check_size: u64
+}
+
+priv fn parse_nx_header_slot(bytes: [u8], file_size: u64) -> Option<NxParsedHeader> {
+    if bytes.len < NX_HEADER_SIZE { return .None }
+    if !std.bytes.starts_with(bytes, "NXAR") { return .None }
+    let major = std.bytes.load_u16_le(bytes, 4u64)
+    let minor = std.bytes.load_u16_le(bytes, 6u64)
+    let hdr_sz = std.bytes.load_u32_le(bytes, 8u64).to_u64()
+    let req_feat = std.bytes.load_u16_le(bytes, 12u64)
+    let opt_feat = std.bytes.load_u16_le(bytes, 14u64)
+    if major != 0u16 || (minor != 2u16 && minor != 3u16) || hdr_sz != NX_HEADER_SIZE ||
+        req_feat != 1u16 || opt_feat != 0u16 {
+        return .None
+    }
+    let expected_crc = std.bytes.load_u32_le(bytes, 252u64)
+    if crc32c(bytes[0u64..252u64]) != expected_crc { return .None }
+    let archive_size = std.bytes.load_u64_le(bytes, 16u64)
+    let check_size = std.bytes.load_u32_le(bytes, 224u64).to_u64()
+    if archive_size > file_size || check_size != NX_CHECK_SIZE { return .None }
+    let cat_sha: [u8; 32] = [0u8; 32]
+    let man_sha: [u8; 32] = [0u8; 32]
+    let idx_sha: [u8; 32] = [0u8; 32]
+    for k in 0u64..32u64 {
+        cat_sha[k] = bytes[120u64 + k]
+        man_sha[k] = bytes[152u64 + k]
+        idx_sha[k] = bytes[184u64 + k]
+    }
+    .Some(NxParsedHeader {
+        archive_size,
+        catalog_offset: std.bytes.load_u64_le(bytes, 24u64),
+        catalog_size: std.bytes.load_u64_le(bytes, 32u64),
+        media_offset: std.bytes.load_u64_le(bytes, 40u64),
+        media_size: std.bytes.load_u64_le(bytes, 48u64),
+        data_offset: std.bytes.load_u64_le(bytes, 56u64),
+        data_size: std.bytes.load_u64_le(bytes, 64u64),
+        manifest_offset: std.bytes.load_u64_le(bytes, 72u64),
+        manifest_size: std.bytes.load_u64_le(bytes, 80u64),
+        block_index_offset: std.bytes.load_u64_le(bytes, 88u64),
+        block_count: std.bytes.load_u64_le(bytes, 96u64),
+        integrity_offset: std.bytes.load_u64_le(bytes, 104u64),
+        integrity_size: std.bytes.load_u64_le(bytes, 112u64),
+        catalog_sha: cat_sha,
+        manifest_sha: man_sha,
+        index_sha: idx_sha,
+        generation: std.bytes.load_u64_le(bytes, 216u64),
+        check_size,
+    })
+}
+
+@derive(Copy)
+struct NxParsedDir {
+    first_entry: u64
+    entry_count: u64
+}
+
+struct NxParsedDirEntry {
+    name: str
+    target: u64
+    kind: u8
+}
+
+@derive(Copy)
+struct NxParsedFile {
+    logical_size: u64
+    first_bref: u64
+    block_count: u64
+    chunk_log2: u8
+    sha256: [u8; 32]
+}
+
+@derive(Copy)
+struct NxParsedSnapshot {
+    program_id: u64
+    snap_type: u8
+    version: u32
+    root_dir: u64
+}
+
+struct NxParsed {
+    hdr: NxParsedHeader
+    snapshots: Vec<NxParsedSnapshot>
+    dirs: Vec<NxParsedDir>
+    entries: Vec<NxParsedDirEntry>
+    files: Vec<NxParsedFile>
+    brefs: Vec<u64>
+    blocks: Vec<NxBlockDesc>
+    checks: Vec<u32>
+}
+
+priv fn parse_nx_fd(fd: std.os.Fd, file_size: u64) -> NxParsed
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if file_size < NX_DATA_START { fail invalid() }
+    let slot_a = read_slice_exact(fd, 0u64, NX_HEADER_SIZE)?
+    let slot_b = read_slice_exact(fd, NX_PAGE_SIZE, NX_HEADER_SIZE)?
+    let ha = parse_nx_header_slot(slot_a.view_of(), file_size)
+    let hb = parse_nx_header_slot(slot_b.view_of(), file_size)
+    let hdr = match (ha, hb) {
+        (.Some(a), .Some(b)) => {
+            if a.generation == b.generation {
+                if slot_a.view_of() != slot_b.view_of() { fail invalid() }
+                move a
+            } else if a.generation > b.generation {
+                move a
+            } else {
+                move b
+            }
+        }
+        (.Some(a), .None) => move a
+        (.None, .Some(b)) => move b
+        (.None, .None) => fail invalid()
+    }
+
+    // Verify Catalog SHA-256 and parse snapshot root directory IDs.
+    if hdr.catalog_size < NX_CATALOG_HDR_SIZE || hdr.catalog_size > 16777216u64 ||
+        hdr.catalog_offset + hdr.catalog_size > hdr.archive_size {
+        fail invalid()
+    }
+    let cat_bytes = read_slice_exact(fd, hdr.catalog_offset, hdr.catalog_size)?
+    let cb = cat_bytes.view_of()
+    if !bytes_eq_32(std.crypto.sha256(cb), hdr.catalog_sha) { fail invalid() }
+    if !std.bytes.starts_with(cb, "NXCT") { fail invalid() }
+    let prog_count = std.bytes.load_u32_le(cb, 24u64).to_u64()
+    let snap_count = std.bytes.load_u32_le(cb, 28u64).to_u64()
+    let prog_off = std.bytes.load_u64_le(cb, 56u64)
+    let snap_off = std.bytes.load_u64_le(cb, 64u64)
+    if snap_count == 0u64 || snap_count > 65536u64 || snap_off + snap_count * 120u64 > cb.len {
+        fail invalid()
+    }
+    let prog_ids = Vec.with_capacity<u64>(prog_count)
+    if prog_count <= 65536u64 && prog_off + prog_count * 64u64 <= cb.len {
+        for pi in 0u64..prog_count {
+            prog_ids.push(std.bytes.load_u64_le(cb, prog_off + pi * 64u64))
+        }
+    }
+    let snapshots = Vec.with_capacity<NxParsedSnapshot>(snap_count)
+    for si in 0u64..snap_count {
+        let sp = snap_off + si * 120u64
+        let pidx = std.bytes.load_u32_le(cb, sp).to_u64()
+        let stype = cb[sp + 4u64]
+        let sver = std.bytes.load_u32_le(cb, sp + 8u64)
+        let sroot = std.bytes.load_u32_le(cb, sp + 12u64).to_u64()
+        let pid = if pidx < prog_ids.len() { prog_ids[pidx] } else { 0u64 }
+        snapshots.push(NxParsedSnapshot {
+            program_id: pid,
+            snap_type: stype,
+            version: sver,
+            root_dir: sroot,
+        })
+    }
+
+    // Verify optional Media region hashes.
+    if hdr.media_size > 0u64 {
+        if hdr.media_size < NX_MEDIA_HDR_SIZE || hdr.media_offset + hdr.media_size > hdr.archive_size {
+            fail invalid()
+        }
+        let mhdr_b = read_slice_exact(fd, hdr.media_offset, NX_MEDIA_HDR_SIZE)?
+        let mh = mhdr_b.view_of()
+        if !std.bytes.starts_with(mh, "NXMD") { fail invalid() }
+        let mcount = std.bytes.load_u32_le(mh, 16u64).to_u64()
+        let rtbl = std.bytes.load_u32_le(mh, 24u64).to_u64()
+        if rtbl + mcount * 64u64 > hdr.media_size { fail invalid() }
+        let mrec_b = read_slice_exact(fd, hdr.media_offset + rtbl, mcount * 64u64)?
+        let mr = mrec_b.view_of()
+        for mi in 0u64..mcount {
+            let p = mi * 64u64
+            let sz = std.bytes.load_u64_le(mr, p + 4u64)
+            let doff = std.bytes.load_u64_le(mr, p + 20u64)
+            let expected: [u8; 32] = [0u8; 32]
+            for k in 0u64..32u64 { expected[k] = mr[p + 28u64 + k] }
+            if doff + sz > hdr.media_size { fail invalid() }
+            let payload = read_slice_exact(fd, hdr.media_offset + doff, sz)?
+            if !bytes_eq_32(std.crypto.sha256(payload.view_of()), expected) { fail invalid() }
+        }
+    }
+
+    // Verify Manifest SHA-256 and parse tables.
+    if hdr.manifest_size < NX_MANIFEST_HDR_SIZE || hdr.manifest_size > 67108864u64 ||
+        hdr.manifest_offset + hdr.manifest_size > hdr.archive_size {
+        fail invalid()
+    }
+    let man_bytes = read_slice_exact(fd, hdr.manifest_offset, hdr.manifest_size)?
+    let mb = man_bytes.view_of()
+    if !bytes_eq_32(std.crypto.sha256(mb), hdr.manifest_sha) { fail invalid() }
+    if !std.bytes.starts_with(mb, "NXMF") { fail invalid() }
+    let dcount = std.bytes.load_u32_le(mb, 16u64).to_u64()
+    let fcount = std.bytes.load_u32_le(mb, 20u64).to_u64()
+    let ecount = std.bytes.load_u32_le(mb, 24u64).to_u64()
+    let brcount = std.bytes.load_u32_le(mb, 28u64).to_u64()
+    let dtbl = std.bytes.load_u64_le(mb, 32u64)
+    let ftbl = std.bytes.load_u64_le(mb, 40u64)
+    let etbl = std.bytes.load_u64_le(mb, 48u64)
+    let brtbl = std.bytes.load_u64_le(mb, 56u64)
+    let ppool = std.bytes.load_u64_le(mb, 64u64)
+    let ppsize = std.bytes.load_u64_le(mb, 72u64)
+    if dcount == 0u64 || dtbl + dcount * 16u64 > mb.len || ppool + ppsize > mb.len { fail invalid() }
+    if fcount > 0u64 && ftbl + fcount * 64u64 > mb.len { fail invalid() }
+    if ecount > 0u64 && etbl + ecount * 24u64 > mb.len { fail invalid() }
+    if brcount > 0u64 && brtbl + brcount * 4u64 > mb.len { fail invalid() }
+
+    let dirs = Vec.with_capacity<NxParsedDir>(dcount)
+    for i in 0u64..dcount {
+        let p = dtbl + i * 16u64
+        let fe = std.bytes.load_u32_le(mb, p).to_u64()
+        let ec = std.bytes.load_u32_le(mb, p + 4u64).to_u64()
+        if fe + ec > ecount { fail invalid() }
+        dirs.push(NxParsedDir { first_entry: fe, entry_count: ec })
+    }
+    let files = Vec.with_capacity<NxParsedFile>(fcount)
+    for i in 0u64..fcount {
+        let p = ftbl + i * 64u64
+        let lsz = std.bytes.load_u64_le(mb, p)
+        let fb = std.bytes.load_u32_le(mb, p + 8u64).to_u64()
+        let bc = std.bytes.load_u32_le(mb, p + 12u64).to_u64()
+        let clog = mb[p + 16u64]
+        let sha: [u8; 32] = [0u8; 32]
+        for k in 0u64..32u64 { sha[k] = mb[p + 20u64 + k] }
+        if fb + bc > brcount || clog < 16u8 || clog > 20u8 { fail invalid() }
+        files.push(NxParsedFile { logical_size: lsz, first_bref: fb, block_count: bc, chunk_log2: clog, sha256: sha })
+    }
+    let entries = Vec.with_capacity<NxParsedDirEntry>(ecount)
+    for i in 0u64..ecount {
+        let p = etbl + i * 24u64
+        let noff = std.bytes.load_u64_le(mb, p)
+        let nlen = std.bytes.load_u32_le(mb, p + 8u64).to_u64()
+        let target = std.bytes.load_u32_le(mb, p + 12u64).to_u64()
+        let kind = mb[p + 16u64]
+        if noff < ppool || noff + nlen > ppool + ppsize { fail invalid() }
+        let name = std.text.from_utf8_slice(mb[noff..noff + nlen]) ?? fail invalid()
+        if !safe_entry_name(name) { fail invalid() }
+        if kind == 1u8 {
+            if target >= dcount { fail invalid() }
+        } else if kind == 2u8 {
+            if target >= fcount { fail invalid() }
+        } else {
+            fail invalid()
+        }
+        entries.push(NxParsedDirEntry { name: move name, target, kind })
+    }
+    let brefs = Vec.with_capacity<u64>(brcount)
+    for i in 0u64..brcount {
+        let bid = std.bytes.load_u32_le(mb, brtbl + i * 4u64).to_u64()
+        if bid >= hdr.block_count { fail invalid() }
+        brefs.push(bid)
+    }
+
+    // Verify Hot Block Index + Integrity Table combined SHA-256.
+    let blocks = Vec.with_capacity<NxBlockDesc>(hdr.block_count)
+    let checks = Vec.new<u32>()
+    let idx_hasher = std.crypto.Sha256.new()
+    if hdr.block_count > 0u64 {
+        let bidx_len = hdr.block_count * 24u64
+        if hdr.block_index_offset + bidx_len > hdr.archive_size ||
+            hdr.integrity_offset + hdr.integrity_size > hdr.archive_size ||
+            (hdr.integrity_size % 4u64) != 0u64 {
+            fail invalid()
+        }
+        let bidx_bytes = read_slice_exact(fd, hdr.block_index_offset, bidx_len)?
+        let itbl_bytes = read_slice_exact(fd, hdr.integrity_offset, hdr.integrity_size)?
+        idx_hasher.update(bidx_bytes.view_of())
+        idx_hasher.update(itbl_bytes.view_of())
+        let bb = bidx_bytes.view_of()
+        for i in 0u64..hdr.block_count {
+            let p = i * 24u64
+            let doff = std.bytes.load_u64_le(bb, p)
+            let ssz = std.bytes.load_u32_le(bb, p + 8u64)
+            let lsz = std.bytes.load_u32_le(bb, p + 12u64)
+            let codec = bb[p + 16u64]
+            let fchk = std.bytes.load_u32_le(bb, p + 20u64)
+            if codec > 1u8 || ssz == 0u32 || lsz == 0u32 || doff + ssz.to_u64() > hdr.archive_size {
+                fail invalid()
+            }
+            blocks.push(NxBlockDesc {
+                data_offset: doff,
+                stored_size: ssz,
+                logical_size: lsz,
+                codec,
+                first_check: fchk,
+            })
+        }
+        let ib = itbl_bytes.view_of()
+        let ccount = hdr.integrity_size / 4u64
+        checks.reserve(ccount)
+        for i in 0u64..ccount {
+            checks.push(std.bytes.load_u32_le(ib, i * 4u64))
+        }
+    }
+    if !bytes_eq_32(idx_hasher.finish(), hdr.index_sha) { fail invalid() }
+
+    NxParsed {
+        hdr: move hdr,
+        snapshots: move snapshots,
+        dirs: move dirs,
+        entries: move entries,
+        files: move files,
+        brefs: move brefs,
+        blocks: move blocks,
+        checks: move checks,
+    }
+}
+
+priv fn decode_and_verify_nx_block(
+    fd: std.os.Fd,
+    blk: NxBlockDesc,
+    checks: Vec<u32>,
+    mut scratch: std.compress.zstd.DecompressScratch,
+    mut raw_buf: std.bytes.Bytes,
+    mut dec_buf: Vec<u8>,
+) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    raw_buf.clear()
+    read_exact_into(fd, blk.data_offset, blk.stored_size.to_u64(), mut raw_buf)?
+    dec_buf.clear()
+    let lsz = blk.logical_size.to_u64()
+    if blk.codec == 0u8 {
+        if blk.stored_size != blk.logical_size { fail invalid() }
+        let s = raw_buf.view_of()
+        dec_buf.reserve(lsz)
+        for i in 0u64..lsz { dec_buf.push(s[i]) }
+    } else {
+        let got = std.compress.zstd.decompress_with_scratch_into(
+            raw_buf.view_of(),
+            lsz,
+            mut scratch,
+            mut dec_buf,
+        ) catch {
+            _ => fail invalid()
+        }
+        if got != lsz { fail invalid() }
+    }
+    // Check every 16 KiB slice CRC-32C against the Integrity Table.
+    let slice = dec_buf.view_of()
+    let cpos = 0u64
+    let ci = blk.first_check.to_u64()
+    while cpos < lsz {
+        if ci >= checks.len() { fail invalid() }
+        let cend = std.num.min(cpos + NX_CHECK_SIZE, lsz)
+        if crc32c(slice[cpos..cend]) != checks[ci] {
+            fail Problem { en: "NX block CRC-32C integrity check failed.", zh: "NX 数据块 CRC-32C 校验失败" }
+        }
+        cpos = cend
+        ci += 1u64
+    }
+}
+
+priv fn extract_or_verify_nx_file(
+    fd: std.os.Fd,
+    parsed: NxParsed,
+    f: NxParsedFile,
+    out_path: Option<str>,
+    mut scratch: std.compress.zstd.DecompressScratch,
+    mut raw_buf: std.bytes.Bytes,
+    mut dec_buf: Vec<u8>,
+    mut m: Meter,
+    bus: Bus,
+    stage: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    let hasher = std.crypto.Sha256.new()
+    let dst_opt: Option<std.os.Fd> = if out_path is .Some(p) {
+        .Some(std.sys.Fs.open(p, .CreateNew)?)
+    } else {
+        .None
+    }
+    defer {
+        match move dst_opt {
+            .Some(ofd) => std.sys.Fs.close_quiet(move ofd)
+            .None => {}
+        }
+    }
+    let total_got = 0u64
+    for bi in 0u64..f.block_count {
+        guard(bus, m.id)?
+        let bid = parsed.brefs[f.first_bref + bi]
+        let blk = parsed.blocks[bid]
+        decode_and_verify_nx_block(fd, blk, parsed.checks, mut scratch, mut raw_buf, mut dec_buf)?
+        hasher.update(dec_buf.view_of())
+        if dst_opt is .Some(ofd) { std.sys.Fs.write_all(ofd, dec_buf.view_of())? }
+        total_got += dec_buf.len()
+        advance(mut m, bus, dec_buf.len(), stage)?
+    }
+    if total_got != f.logical_size || !bytes_eq_32(hasher.finish(), f.sha256) {
+        fail Problem { en: "NX file SHA-256 verification failed.", zh: "NX 文件 SHA-256 校验失败" }
+    }
+    if dst_opt is .Some(ofd) { std.sys.Fs.sync(ofd, .Ordered)? }
+}
+
+priv fn walk_nx_dir(
+    fd: std.os.Fd,
+    parsed: NxParsed,
+    dir_idx: u64,
+    dest_dir: str,
+    depth: u64,
+    mut scratch: std.compress.zstd.DecompressScratch,
+    mut raw_buf: std.bytes.Bytes,
+    mut dec_buf: Vec<u8>,
+    mut m: Meter,
+    bus: Bus,
+    stage: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    if depth > NX_MAX_DEPTH { fail invalid() }
+    let d = parsed.dirs[dir_idx]
+    for i in 0u64..d.entry_count {
+        guard(bus, m.id)?
+        let e = parsed.entries[d.first_entry + i]
+        if e.kind == 1u8 {
+            let sub = join(dest_dir, e.name)
+            std.sys.Fs.make_dir_all(sub)?
+            walk_nx_dir(fd, parsed, e.target, sub, depth + 1u64, mut scratch, mut raw_buf, mut dec_buf, mut m, bus, stage)?
+        } else {
+            let f = parsed.files[e.target]
+            extract_or_verify_nx_file(
+                fd,
+                parsed,
+                f,
+                .Some(join(dest_dir, e.name)),
+                mut scratch,
+                mut raw_buf,
+                mut dec_buf,
+                mut m,
+                bus,
+                stage,
+            )?
+        }
+    }
+}
+
+pub fn verify_nx(j: Job, bus: Bus)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    let fd = std.sys.Fs.open(j.inputs[0u64], .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let fsz = std.sys.Fs.stat_fd(fd)?.len
+    let parsed = parse_nx_fd(fd, fsz)?
+    let total = 0u64
+    for f in parsed.files { total += f.logical_size }
+    let m = Meter { id: j.id, total }
+    let stage = bus.language().text("Verifying", "校验中")
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    let raw_buf = std.bytes.Bytes.new()
+    let dec_buf = Vec.new<u8>()
+    for f in parsed.files {
+        extract_or_verify_nx_file(fd, parsed, f, .None, mut scratch, mut raw_buf, mut dec_buf, mut m, bus, stage)?
+    }
+}
+
+pub fn op_unpack_nx(j: Job, dir: str, bus: Bus)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+    let input = j.inputs[0u64]
+    let fd = std.sys.Fs.open(input, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let fsz = std.sys.Fs.stat_fd(fd)?.len
+    let parsed = parse_nx_fd(fd, fsz)?
+    let total = 0u64
+    for f in parsed.files { total += f.logical_size }
+    let m = Meter { id: j.id, total }
+    let stage = bus.language().text("Extracting", "解包中")
+
+    let out_root = join(dir, stem(input))
+    std.sys.Fs.make_dir_all(out_root)?
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    let raw_buf = std.bytes.Bytes.new()
+    let dec_buf = Vec.new<u8>()
+    if parsed.snapshots.len() == 1u64 && parsed.snapshots[0u64].snap_type == 0u8 {
+        walk_nx_dir(
+            fd,
+            parsed,
+            parsed.snapshots[0u64].root_dir,
+            out_root,
+            0u64,
+            mut scratch,
+            mut raw_buf,
+            mut dec_buf,
+            mut m,
+            bus,
+            stage,
+        )?
+    } else {
+        for si in 0u64..parsed.snapshots.len() {
+            let snap = parsed.snapshots[si]
+            let sub = if snap.snap_type == 0u8 {
+                join(out_root, "base")
+            } else if snap.snap_type == 1u8 {
+                join(join(out_root, "updates"), "${snap.version}")
+            } else if snap.snap_type == 2u8 {
+                let tid_hex = std.text.ascii_upper_str(format_hex_u64(snap.program_id))
+                join(join(out_root, "dlc"), tid_hex)
+            } else {
+                join(out_root, "snapshot-$si")
+            }
+            std.sys.Fs.make_dir_all(sub)?
+            walk_nx_dir(
+                fd,
+                parsed,
+                snap.root_dir,
+                sub,
+                0u64,
+                mut scratch,
+                mut raw_buf,
+                mut dec_buf,
+                mut m,
+                bus,
+                stage,
+            )?
+        }
+    }
+}

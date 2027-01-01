@@ -76,21 +76,6 @@ pub fn save_prefs(s: State) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write_atomic(s.config, std.json.encode(s.prefs))?
 }
 
-pub fn engine_path() -> str needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var_non_empty("BLOOD_NX_BATCH_ENGINE") is .Some(path) { return path }
-    if std.sys.Env.var_non_empty("NX_BATCH_ENGINE") is .Some(path) { return path }
-    let bin = if std.os.target() is .Windows { "nxpress.exe" } else { "nxpress" }
-    if std.os.argv0_bytes() is .Some(argv) {
-        let name = argv.to_str() ?? ""
-        if !name.is_empty() && (name.contains("/") || name.contains("\\")) {
-            let path = std.sys.Fs.resolve(name) ?? name.clone()
-            let candidate = join(parent(path), bin)
-            if std.sys.Fs.exists(candidate) ?? false { return candidate }
-        }
-    }
-    bin
-}
-
 pub fn initial(cpu: u64, system_lang: Language, headless: bool) -> State
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if headless {
@@ -100,7 +85,6 @@ pub fn initial(cpu: u64, system_lang: Language, headless: bool) -> State
             system_theme: ThemeMode.Dark,
             tools: catalog(system_lang),
             cpu,
-            engine: engine_path(),
         }
     }
     let path = config_path()
@@ -120,6 +104,5 @@ pub fn initial(cpu: u64, system_lang: Language, headless: bool) -> State
         cpu,
         prefs: move prefs,
         config: move path,
-        engine: engine_path(),
     }
 }

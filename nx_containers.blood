@@ -1,0 +1,740 @@
+// Pure-Blood Nintendo Switch container parsers and builders:
+//   - PFS0 (NSP / NSZ / NCA embedded PFS0)
+//   - HFS0 and XCI HEAD (XCI / XCZ)
+//   - NCA3 / NCA2 header decryption, section table, BKTR subsection parsing
+//   - Ticket (.tik) titlekey decryption
+//   - CNMT (Content Meta) packaged content records
+//   - NPDM (main.npdm) program ID parser
+namespace blood_nx_batch
+
+pub const NCA_HEADER_SIZE: u64 = 0x4000u64
+pub const NCA_MAIN_HDR_LEN: u64 = 0xC00u64
+pub const NCA_SECTOR_SIZE: u64 = 0x200u64
+pub const XCI_ROOT_OFFSET: u64 = 0xF000u64
+
+pub struct ContainerEntry {
+    name: str
+    offset: u64
+    size: u64
+    hash_size: u32 = 0u32
+    hash: [u8; 32] = [0u8; 32]
+    has_hash: bool = false
+}
+
+pub struct XciLayout {
+    root_offset: u64
+    root_header_size: u64
+    root_header_hash: [u8; 32]
+    card_size_byte: u8
+    partitions: Vec<ContainerEntry>
+    secure_offset: u64
+    secure_size: u64
+    secure_entries: Vec<ContainerEntry>
+}
+
+@inline
+pub fn align_up(v: u64, align: u64) -> u64 {
+    if align <= 1u64 { return v }
+    let rem = v % align
+    if rem == 0u64 { v } else { v + (align - rem) }
+}
+
+pub fn read_slice_exact(fd: std.os.Fd, at: u64, n: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let buf = std.bytes.Bytes.with_capacity(n)
+    read_exact_into(fd, at, n, mut buf)?
+    buf
+}
+
+// ---------------------------------------------------------------------------
+// PFS0 (NSP / NSZ / inner NCA PFS0)
+// ---------------------------------------------------------------------------
+
+pub fn parse_pfs0_bytes(bytes: [u8], base_offset: u64, total_size: u64) -> Vec<ContainerEntry>
+    fails { Problem } {
+    if bytes.len < 16u64 || !std.bytes.starts_with(bytes, "PFS0") { fail invalid() }
+    let count = std.bytes.load_u32_le(bytes, 4u64).to_u64()
+    let str_size = std.bytes.load_u32_le(bytes, 8u64).to_u64()
+    let table_end = 16u64 + count * 24u64
+    let data_start = table_end + str_size
+    if count > 65536u64 || str_size > 16777216u64 || data_start > bytes.len || data_start > total_size {
+        fail invalid()
+    }
+    let entries = Vec.with_capacity<ContainerEntry>(count)
+    for i in 0u64..count {
+        let pos = 16u64 + i * 24u64
+        let rel = std.bytes.load_u64_le(bytes, pos)
+        let sz = std.bytes.load_u64_le(bytes, pos + 8u64)
+        let str_off = std.bytes.load_u32_le(bytes, pos + 16u64).to_u64()
+        if str_off >= str_size || rel > total_size - data_start || sz > total_size - data_start - rel {
+            fail invalid()
+        }
+        let lo = table_end + str_off
+        let hi = std.bytes.find_byte(bytes, lo, std.num.min(data_start, lo + 241u64), 0u8)
+        if hi >= data_start || hi - lo > 240u64 { fail invalid() }
+        let name = std.text.from_utf8_slice(bytes[lo..hi]) ?? fail invalid()
+        if !safe_entry_name(name) { fail invalid() }
+        entries.push(ContainerEntry {
+            name: move name,
+            offset: base_offset + data_start + rel,
+            size: sz,
+        })
+    }
+    entries
+}
+
+pub fn parse_pfs0_fd(fd: std.os.Fd, base_offset: u64, total_size: u64) -> Vec<ContainerEntry>
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if total_size < 16u64 { fail invalid() }
+    let hdr = read_slice_exact(fd, base_offset, 16u64)?
+    if !std.bytes.starts_with(hdr.view_of(), "PFS0") { fail invalid() }
+    let count = std.bytes.load_u32_le(hdr.view_of(), 4u64).to_u64()
+    let str_size = std.bytes.load_u32_le(hdr.view_of(), 8u64).to_u64()
+    let header_len = 16u64 + count * 24u64 + str_size
+    if count > 65536u64 || str_size > 16777216u64 || header_len > total_size { fail invalid() }
+    let full = read_slice_exact(fd, base_offset, header_len)?
+    parse_pfs0_bytes(full.view_of(), base_offset, total_size)?
+}
+
+pub fn build_pfs0_header(names: Vec<str>, sizes: Vec<u64>) -> std.bytes.Bytes {
+    let count = names.len()
+    let str_buf = std.bytes.Bytes.new()
+    let str_offs = Vec.with_capacity<u32>(count)
+    for name in names {
+        str_offs.push(str_buf.len().to_u32())
+        str_buf.push_str(name)
+        str_buf.push_byte(0u8)
+    }
+    let raw_hdr = 16u64 + count * 24u64 + str_buf.len()
+    let padded_hdr = align_up(raw_hdr, 32u64)
+    let pad = padded_hdr - raw_hdr
+    let padded_str_len = str_buf.len() + pad
+
+    let out = std.bytes.Bytes.with_capacity(padded_hdr)
+    out.push_str("PFS0")
+    out.push_u32_le(count.to_u32())
+    out.push_u32_le(padded_str_len.to_u32())
+    out.push_u32_le(0u32)
+    let rel = 0u64
+    for i in 0u64..count {
+        out.push_u64_le(rel)
+        out.push_u64_le(sizes[i])
+        out.push_u32_le(str_offs[i])
+        out.push_u32_le(0u32)
+        rel += sizes[i]
+    }
+    out.push_bytes(str_buf.view_of())
+    for _i in 0u64..pad { out.push_byte(0u8) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// HFS0 & XCI HEAD
+// ---------------------------------------------------------------------------
+
+pub fn parse_hfs0_fd(fd: std.os.Fd, base_offset: u64, total_size: u64) -> (u64, Vec<ContainerEntry>)
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if total_size < 16u64 { fail invalid() }
+    let hdr = read_slice_exact(fd, base_offset, 16u64)?
+    if !std.bytes.starts_with(hdr.view_of(), "HFS0") { fail invalid() }
+    let count = std.bytes.load_u32_le(hdr.view_of(), 4u64).to_u64()
+    let str_size = std.bytes.load_u32_le(hdr.view_of(), 8u64).to_u64()
+    let table_end = 16u64 + count * 64u64
+    let data_start = table_end + str_size
+    if count > 65536u64 || str_size > 16777216u64 || data_start > total_size { fail invalid() }
+    let full = read_slice_exact(fd, base_offset, data_start)?
+    let bytes = full.view_of()
+    let entries = Vec.with_capacity<ContainerEntry>(count)
+    for i in 0u64..count {
+        let pos = 16u64 + i * 64u64
+        let rel = std.bytes.load_u64_le(bytes, pos)
+        let sz = std.bytes.load_u64_le(bytes, pos + 8u64)
+        let str_off = std.bytes.load_u32_le(bytes, pos + 16u64).to_u64()
+        let hash_sz = std.bytes.load_u32_le(bytes, pos + 20u64)
+        if str_off >= str_size || rel > total_size - data_start || sz > total_size - data_start - rel {
+            fail invalid()
+        }
+        let lo = table_end + str_off
+        let hi = std.bytes.find_byte(bytes, lo, std.num.min(data_start, lo + 241u64), 0u8)
+        if hi >= data_start || hi - lo > 240u64 { fail invalid() }
+        let name = std.text.from_utf8_slice(bytes[lo..hi]) ?? fail invalid()
+        if !safe_entry_name(name) { fail invalid() }
+        let h: [u8; 32] = [0u8; 32]
+        for k in 0u64..32u64 { h[k] = bytes[pos + 32u64 + k] }
+        entries.push(ContainerEntry {
+            name: move name,
+            offset: base_offset + data_start + rel,
+            size: sz,
+            hash_size: hash_sz,
+            hash: h,
+            has_hash: true,
+        })
+    }
+    (data_start, move entries)
+}
+
+pub fn parse_xci_fd(fd: std.os.Fd, file_size: u64) -> XciLayout
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if file_size < 0x200u64 { fail invalid() }
+    let head = read_slice_exact(fd, 0x100u64, 0x100u64)?
+    let hb = head.view_of()
+    if !std.bytes.starts_with(hb, "HEAD") { fail invalid() }
+    let card_size_byte = hb[0x0Du64]
+    let root_offset = std.bytes.load_u64_le(hb, 0x30u64)
+    let root_header_size = std.bytes.load_u64_le(hb, 0x38u64)
+    let root_hash: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { root_hash[i] = hb[0x40u64 + i] }
+    if root_offset >= file_size || root_header_size > file_size - root_offset { fail invalid() }
+    let (_root_hdr_len, parts) = parse_hfs0_fd(fd, root_offset, file_size - root_offset)?
+    let secure_offset = 0u64
+    let secure_size = 0u64
+    let found_secure = for p in parts {
+        if p.name == "secure" {
+            secure_offset = p.offset
+            secure_size = p.size
+            break true
+        }
+    } else {
+        false
+    }
+    if !found_secure { fail invalid() }
+    let (_sec_hdr_len, sec_entries) = parse_hfs0_fd(fd, secure_offset, secure_size)?
+    XciLayout {
+        root_offset,
+        root_header_size,
+        root_header_hash: root_hash,
+        card_size_byte,
+        partitions: move parts,
+        secure_offset,
+        secure_size,
+        secure_entries: move sec_entries,
+    }
+}
+
+pub struct Hfs0BuildItem {
+    name: str
+    size: u64
+    hash_size: u32
+    hash: [u8; 32]
+}
+
+pub fn build_hfs0_header(items: Vec<Hfs0BuildItem>, align: u64) -> std.bytes.Bytes {
+    let count = items.len()
+    let str_buf = std.bytes.Bytes.new()
+    let str_offs = Vec.with_capacity<u32>(count)
+    for item in items {
+        str_offs.push(str_buf.len().to_u32())
+        str_buf.push_str(item.name)
+        str_buf.push_byte(0u8)
+    }
+    let raw_hdr = 16u64 + count * 64u64 + str_buf.len()
+    let padded_hdr = align_up(raw_hdr, align)
+    let pad = padded_hdr - raw_hdr
+    let padded_str_len = str_buf.len() + pad
+
+    let out = std.bytes.Bytes.with_capacity(padded_hdr)
+    out.push_str("HFS0")
+    out.push_u32_le(count.to_u32())
+    out.push_u32_le(padded_str_len.to_u32())
+    out.push_u32_le(0u32)
+    let rel = 0u64
+    for i in 0u64..count {
+        out.push_u64_le(rel)
+        out.push_u64_le(items[i].size)
+        out.push_u32_le(str_offs[i])
+        out.push_u32_le(items[i].hash_size)
+        out.push_u64_le(0u64)
+        out.push_bytes(items[i].hash)
+        rel += items[i].size
+    }
+    out.push_bytes(str_buf.view_of())
+    for _i in 0u64..pad { out.push_byte(0u8) }
+    out
+}
+
+pub fn select_gamecard_size_byte(total_bytes: u64) -> u8 {
+    let gb: u64 = 1073741824u64
+    if total_bytes <= gb { 0xFAu8 }
+    else if total_bytes <= 2u64 * gb { 0xF8u8 }
+    else if total_bytes <= 4u64 * gb { 0xF0u8 }
+    else if total_bytes <= 8u64 * gb { 0xE0u8 }
+    else if total_bytes <= 16u64 * gb { 0xE1u8 }
+    else { 0xE2u8 }
+}
+
+pub fn build_xci_head(
+    total_size: u64,
+    root_header: [u8],
+    secure_start_offset: u64,
+) -> Vec<u8> {
+    let buf = Vec.filled<u8>(XCI_ROOT_OFFSET, 0u8)
+    let b = std.bytes.Bytes.with_capacity(0x200u64)
+    // Bytes 0x000..0x100: RSA-2048 signature placeholder (zeroed).
+    for _i in 0u64..0x100u64 { b.push_byte(0u8) }
+    // Bytes 0x100..0x200: XCI HEAD.
+    b.push_str("HEAD")
+    b.push_u32_le(0xFFFFFFFFu32)
+    b.push_u32_le(0xFFFFFFFFu32)
+    b.push_byte(0u8)
+    b.push_byte(select_gamecard_size_byte(total_size))
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_u64_le(0u64)
+    let valid_end_page = if total_size >= 0x200u64 { (total_size / 0x200u64) - 1u64 } else { 0u64 }
+    b.push_u64_le(valid_end_page)
+    for _i in 0u64..16u64 { b.push_byte(0u8) }
+    b.push_u64_le(XCI_ROOT_OFFSET)
+    b.push_u64_le(root_header.len)
+    let root_hash = std.crypto.sha256(root_header)
+    b.push_bytes(root_hash)
+    // Initial data hash: SHA-256 of the zeroed 0x200 bytes at 0x1000..0x1200.
+    let zero_init: [u8; 512] = [0u8; 512]
+    b.push_bytes(std.crypto.sha256(zero_init))
+    b.push_u32_le(1u32)
+    b.push_u32_le(2u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le((secure_start_offset / 0x200u64).to_u32())
+    let head_vec = std.bytes.Bytes.into_vec(move b)
+    for i in 0u64..head_vec.len() { buf[i] = head_vec[i] }
+    buf
+}
+
+// ---------------------------------------------------------------------------
+// Ticket (.tik) parsing
+// ---------------------------------------------------------------------------
+
+pub struct TicketInfo {
+    rights_id: str
+    encrypted_titlekey: [u8; 16]
+    titlekey_type: u8
+    master_key_rev: u64
+}
+
+pub fn parse_ticket(bytes: [u8]) -> Option<TicketInfo> {
+    if bytes.len < 0x180u64 { return .None }
+    let sig_type = std.bytes.load_u32_le(bytes, 0u64)
+    let body = match sig_type {
+        0x010000u32 | 0x010003u32 => 0x240u64
+        0x010001u32 | 0x010004u32 => 0x140u64
+        0x010002u32 | 0x010005u32 => 0x80u64
+        _ => return .None
+    }
+    if bytes.len < body + 0x170u64 { return .None }
+    let enc_tk: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { enc_tk[i] = bytes[body + 0x40u64 + i] }
+    let tk_type = bytes[body + 0x141u64]
+    let rev_raw = bytes[body + 0x145u64].to_u64()
+    let rev = if rev_raw == 0u64 { 0u64 } else { rev_raw - 1u64 }
+    let rid: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { rid[i] = bytes[body + 0x160u64 + i] }
+    .Some(TicketInfo {
+        rights_id: std.enc.hex_str(rid),
+        encrypted_titlekey: enc_tk,
+        titlekey_type: tk_type,
+        master_key_rev: rev,
+    })
+}
+
+pub fn collect_container_titlekeys(
+    fd: std.os.Fd,
+    entries: Vec<ContainerEntry>,
+    keys: KeyStore,
+) -> Map<str, [u8; 16]> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let map = Map.new<str, [u8; 16]>()
+    for e in entries {
+        if suffix(e.name) != "tik" || e.size > 65536u64 { continue }
+        let raw = read_slice_exact(fd, e.offset, e.size) catch {
+            Problem { .. } => continue
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        }
+        let .Some(tik) = parse_ticket(raw.view_of()) else { continue }
+        if tik.titlekey_type != 0u8 { continue }
+        if keys.titlekeks.lookup(tik.master_key_rev) is .Some(tkek) {
+            let dec = aes128_ecb_decrypt_16(tkek, tik.encrypted_titlekey)
+            map.insert(tik.rights_id, dec)
+        }
+    }
+    map
+}
+
+// ---------------------------------------------------------------------------
+// NCA3 / NCA2 header & section crypto metadata
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct NcaSection {
+    offset: u64
+    size: u64
+    fs_type: u8
+    hash_type: u8
+    crypto_type: u8
+    ctr_hi: [u8; 8]
+    bktr_subsec_offset: u64
+    bktr_subsec_size: u64
+    is_sparse: bool
+}
+
+pub struct NcaInfo {
+    is_nca2: bool
+    distribution_type: u8
+    content_type: u8
+    kaek_index: u8
+    master_key_rev: u64
+    content_size: u64
+    program_id: u64
+    rights_id: str
+    has_rights_id: bool
+    ctr_key: [u8; 16]
+    has_ctr_key: bool
+    sections: Vec<NcaSection>
+}
+
+priv fn bytes_all_zero(data: [u8]) -> bool {
+    for i in 0u64..data.len {
+        if data[i] != 0u8 { return false }
+    }
+    true
+}
+
+pub fn decrypt_nca_header(enc_hdr: [u8], header_key: [u8; 32]) -> Vec<u8> fails { Problem } {
+    if enc_hdr.len < NCA_MAIN_HDR_LEN { fail invalid() }
+    let dec = Vec.with_capacity<u8>(NCA_MAIN_HDR_LEN)
+    for i in 0u64..NCA_MAIN_HDR_LEN { dec.push(enc_hdr[i]) }
+    // Decrypt first 0x400 bytes (sectors 0 and 1).
+    aes128_xts_decrypt(header_key, 0u64, NCA_SECTOR_SIZE, mut dec[0u64..0x400u64])
+    let is_nca3 = dec[0x200u64] == 78u8 && dec[0x201u64] == 67u8 && dec[0x202u64] == 65u8 && dec[0x203u64] == 51u8
+    let is_nca2 = dec[0x200u64] == 78u8 && dec[0x201u64] == 67u8 && dec[0x202u64] == 65u8 && dec[0x203u64] == 50u8
+    if !is_nca3 && !is_nca2 { fail invalid() }
+    if is_nca3 {
+        aes128_xts_decrypt(header_key, 2u64, NCA_SECTOR_SIZE, mut dec[0x400u64..0xC00u64])
+    } else {
+        for s in 0u64..4u64 {
+            let off = 0x400u64 + s * NCA_SECTOR_SIZE
+            aes128_xts_decrypt(header_key, 0u64, NCA_SECTOR_SIZE, mut dec[off..off + NCA_SECTOR_SIZE])
+        }
+    }
+    dec
+}
+
+pub fn parse_nca_header(
+    enc_hdr: [u8],
+    keys: KeyStore,
+    tik_keys: Map<str, [u8; 16]>,
+) -> NcaInfo fails { Problem } {
+    let .Some(hkey) = keys.header_key else {
+        fail Problem {
+            en: "The local keys (prod.keys) required to read this container are missing.",
+            zh: "缺少读取此容器所需的本地密钥（prod.keys）",
+        }
+    }
+    let dec = decrypt_nca_header(enc_hdr, hkey)?
+    let b = dec.view_of()
+    let is_nca2 = b[0x203u64] == 50u8
+    let distribution_type = b[0x204u64]
+    let content_type = b[0x205u64]
+    let kg_old = b[0x206u64].to_u64()
+    let kaek_index = b[0x207u64]
+    let content_size = std.bytes.load_u64_le(b, 0x208u64)
+    let program_id = std.bytes.load_u64_le(b, 0x210u64)
+    let kg_new = b[0x220u64].to_u64()
+    let kg = std.num.max(kg_old, kg_new)
+    let master_key_rev = if kg == 0u64 { 0u64 } else { kg - 1u64 }
+
+    let rid_bytes: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { rid_bytes[i] = b[0x230u64 + i] }
+    let has_rights_id = !bytes_all_zero(rid_bytes)
+    let rights_id = std.enc.hex_str(rid_bytes)
+
+    let ctr_key: [u8; 16] = [0u8; 16]
+    let has_ctr_key = false
+    if has_rights_id {
+        if tik_keys.lookup(rights_id) is .Some(tk) {
+            ctr_key = tk
+            has_ctr_key = true
+        } else if keys.title_keys.lookup(rights_id) is .Some(tk) {
+            ctr_key = tk
+            has_ctr_key = true
+        }
+    } else if keys.key_area_key(kaek_index, master_key_rev) is .Some(kak) {
+        let enc_ctr: [u8; 16] = [0u8; 16]
+        for i in 0u64..16u64 { enc_ctr[i] = b[0x320u64 + i] }
+        ctr_key = aes128_ecb_decrypt_16(kak, enc_ctr)
+        has_ctr_key = true
+    }
+
+    let sections = Vec.with_capacity<NcaSection>(4u64)
+    for i in 0u64..4u64 {
+        let ent = 0x240u64 + i * 16u64
+        let media_start = std.bytes.load_u32_le(b, ent).to_u64()
+        let media_end = std.bytes.load_u32_le(b, ent + 4u64).to_u64()
+        if media_end <= media_start { continue }
+        let sec_off = media_start * NCA_SECTOR_SIZE
+        let sec_sz = (media_end - media_start) * NCA_SECTOR_SIZE
+        let fs_off = 0x400u64 + i * NCA_SECTOR_SIZE
+        let fs_type = b[fs_off + 2u64]
+        let hash_type = b[fs_off + 3u64]
+        let crypto_type = b[fs_off + 4u64]
+        let ctr_hi: [u8; 8] = [0u8; 8]
+        for k in 0u64..8u64 { ctr_hi[k] = b[fs_off + 0x147u64 - k] }
+        let bktr_subsec_offset = std.bytes.load_u64_le(b, fs_off + 0x120u64)
+        let bktr_subsec_size = std.bytes.load_u64_le(b, fs_off + 0x128u64)
+        let sparse_size = std.bytes.load_u64_le(b, fs_off + 0x150u64)
+        sections.push(NcaSection {
+            offset: sec_off,
+            size: sec_sz,
+            fs_type,
+            hash_type,
+            crypto_type,
+            ctr_hi,
+            bktr_subsec_offset,
+            bktr_subsec_size,
+            is_sparse: sparse_size != 0u64,
+        })
+    }
+
+    NcaInfo {
+        is_nca2,
+        distribution_type,
+        content_type,
+        kaek_index,
+        master_key_rev,
+        content_size,
+        program_id,
+        rights_id: move rights_id,
+        has_rights_id,
+        ctr_key,
+        has_ctr_key,
+        sections: move sections,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BKTR subsection expansion (for Update / Patch NCA sections, crypto_type == 4)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct NczSectionDesc {
+    offset: u64
+    size: u64
+    crypto_type: u64
+    key: [u8; 16]
+    ctr: [u8; 16]
+}
+
+pub fn expand_bktr_section(
+    fd: std.os.Fd,
+    nca_base: u64,
+    sec: NcaSection,
+    ctr_key: [u8; 16],
+) -> Vec<NczSectionDesc> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let out = Vec.new<NczSectionDesc>()
+    if sec.bktr_subsec_size < 0x10u64 || sec.bktr_subsec_size > 16777216u64 {
+        fail invalid()
+    }
+    let abs_sub = nca_base + sec.offset + sec.bktr_subsec_offset
+    let raw = read_slice_exact(fd, abs_sub, sec.bktr_subsec_size)?
+    let buf = std.bytes.Bytes.into_vec(move raw)
+    let aes = Aes128Key.new(ctr_key)
+    aes128_ctr_xor(aes, sec.ctr_hi, sec.offset + sec.bktr_subsec_offset, mut buf[0u64..buf.len()])
+    let b = buf.view_of()
+    // BKTR header: 4B padding, 4B bucket_count, 8B total_size, then bucket offsets + 0x4000 buckets.
+    let bucket_count = std.bytes.load_u32_le(b, 4u64).to_u64()
+    if bucket_count == 0u64 || 0x4000u64 + bucket_count * 0x4000u64 > b.len {
+        fail invalid()
+    }
+    // Collect (rel_offset, ctr_gen) entries from all BKTR subsection buckets.
+    let offsets = Vec.new<u64>()
+    let gens = Vec.new<u32>()
+    for bi in 0u64..bucket_count {
+        let bpos = 0x4000u64 + bi * 0x4000u64
+        let entry_count = std.bytes.load_u32_le(b, bpos + 4u64).to_u64()
+        let end_off = std.bytes.load_u64_le(b, bpos + 8u64)
+        for ei in 0u64..entry_count {
+            let epos = bpos + 16u64 + ei * 16u64
+            if epos + 16u64 > bpos + 0x4000u64 { fail invalid() }
+            let rel_off = std.bytes.load_u64_le(b, epos)
+            let gen_ctr = std.bytes.load_u32_le(b, epos + 12u64)
+            offsets.push(rel_off)
+            gens.push(gen_ctr)
+        }
+        if bi + 1u64 == bucket_count {
+            offsets.push(end_off)
+        }
+    }
+    if offsets.len() < 2u64 { fail invalid() }
+    for i in 0u64..gens.len() {
+        let rel_start = offsets[i]
+        let rel_end = offsets[i + 1u64]
+        if rel_end <= rel_start { continue }
+        let ctr16: [u8; 16] = [0u8; 16]
+        ctr16[0u64] = sec.ctr_hi[0u64]
+        ctr16[1u64] = sec.ctr_hi[1u64]
+        ctr16[2u64] = sec.ctr_hi[2u64]
+        ctr16[3u64] = sec.ctr_hi[3u64]
+        let g = gens[i]
+        ctr16[4u64] = ((g >> 24u32) & 0xFFu32).to_u8()
+        ctr16[5u64] = ((g >> 16u32) & 0xFFu32).to_u8()
+        ctr16[6u64] = ((g >> 8u32) & 0xFFu32).to_u8()
+        ctr16[7u64] = (g & 0xFFu32).to_u8()
+        out.push(NczSectionDesc {
+            offset: sec.offset + rel_start,
+            size: rel_end - rel_start,
+            crypto_type: 4u64,
+            key: ctr_key,
+            ctr: ctr16,
+        })
+    }
+    // Include trailing BKTR relocation/subsection metadata region itself encrypted with base ctr_hi.
+    let last_end = offsets[offsets.len() - 1u64]
+    if last_end < sec.size {
+        let ctr16: [u8; 16] = [0u8; 16]
+        for k in 0u64..8u64 { ctr16[k] = sec.ctr_hi[k] }
+        out.push(NczSectionDesc {
+            offset: sec.offset + last_end,
+            size: sec.size - last_end,
+            crypto_type: 4u64,
+            key: ctr_key,
+            ctr: ctr16,
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// CNMT (Content Meta) parser inside .cnmt.nca
+// ---------------------------------------------------------------------------
+
+pub struct CnmtContent {
+    hash: [u8; 32]
+    content_id: str
+    size: u64
+    content_type: u8
+}
+
+pub struct CnmtInfo {
+    title_id: u64
+    version: u32
+    title_type: u8
+    cnmt_nca_name: str
+    contents: Vec<CnmtContent>
+}
+
+pub fn format_hex_u64(v: u64) -> str {
+    let bytes: [u8; 8] = [
+        ((v >> 56u64) & 0xFFu64).to_u8(),
+        ((v >> 48u64) & 0xFFu64).to_u8(),
+        ((v >> 40u64) & 0xFFu64).to_u8(),
+        ((v >> 32u64) & 0xFFu64).to_u8(),
+        ((v >> 24u64) & 0xFFu64).to_u8(),
+        ((v >> 16u64) & 0xFFu64).to_u8(),
+        ((v >> 8u64) & 0xFFu64).to_u8(),
+        (v & 0xFFu64).to_u8(),
+    ]
+    std.enc.hex_str(bytes)
+}
+
+pub fn parse_cnmt_bytes(data: [u8], cnmt_nca_name: str) -> Option<CnmtInfo> {
+    if data.len < 0x20u64 { return .None }
+    let title_id = std.bytes.load_u64_le(data, 0u64)
+    let version = std.bytes.load_u32_le(data, 8u64)
+    let title_type = data[12u64]
+    let ext_hdr_size = std.bytes.load_u16_le(data, 14u64).to_u64()
+    let content_count = std.bytes.load_u16_le(data, 16u64).to_u64()
+    let start = 0x20u64 + ext_hdr_size
+    if content_count > 1024u64 || start > data.len || content_count * 56u64 > data.len - start {
+        return .None
+    }
+    let contents = Vec.with_capacity<CnmtContent>(content_count)
+    for i in 0u64..content_count {
+        let pos = start + i * 56u64
+        let h: [u8; 32] = [0u8; 32]
+        for k in 0u64..32u64 { h[k] = data[pos + k] }
+        let cid: [u8; 16] = [0u8; 16]
+        for k in 0u64..16u64 { cid[k] = data[pos + 32u64 + k] }
+        let sz = data[pos + 48u64].to_u64()
+            | (data[pos + 49u64].to_u64() << 8u64)
+            | (data[pos + 50u64].to_u64() << 16u64)
+            | (data[pos + 51u64].to_u64() << 24u64)
+            | (data[pos + 52u64].to_u64() << 32u64)
+            | (data[pos + 53u64].to_u64() << 40u64)
+        let ctype = data[pos + 54u64]
+        contents.push(CnmtContent {
+            hash: h,
+            content_id: std.enc.hex_str(cid),
+            size: sz,
+            content_type: ctype,
+        })
+    }
+    .Some(CnmtInfo {
+        title_id,
+        version,
+        title_type,
+        cnmt_nca_name: cnmt_nca_name.clone(),
+        contents: move contents,
+    })
+}
+
+pub fn parse_cnmt_nca(
+    fd: std.os.Fd,
+    entry: ContainerEntry,
+    keys: KeyStore,
+    tik_keys: Map<str, [u8; 16]>,
+) -> Option<CnmtInfo> needs { std.sys.Fs } {
+    if entry.size < NCA_MAIN_HDR_LEN || entry.size > 16777216u64 { return .None }
+    let hdr_bytes = read_slice_exact(fd, entry.offset, NCA_MAIN_HDR_LEN) catch {
+        std.sys.IoError { .. } | Problem { .. } => return .None
+    }
+    let nca = parse_nca_header(hdr_bytes.view_of(), keys, tik_keys) catch {
+        Problem { .. } => return .None
+    }
+    if nca.content_type != 1u8 || nca.sections.is_empty() || !nca.has_ctr_key { return .None }
+    let sec = nca.sections[0u64]
+    if sec.size == 0u64 || sec.offset + sec.size > entry.size || sec.size > 8388608u64 { return .None }
+    let raw_sec = read_slice_exact(fd, entry.offset + sec.offset, sec.size) catch {
+        std.sys.IoError { .. } | Problem { .. } => return .None
+    }
+    let sec_vec = std.bytes.Bytes.into_vec(move raw_sec)
+    if sec.crypto_type == 3u8 {
+        let aes = Aes128Key.new(nca.ctr_key)
+        aes128_ctr_xor(aes, sec.ctr_hi, sec.offset, mut sec_vec[0u64..sec_vec.len()])
+    }
+    // Inside Meta NCA section 0 (HierarchicalSha256 PFS0), locate the inner PFS0 magic.
+    let sb = sec_vec.view_of()
+    let pfs_pos = 0u64
+    let found = false
+    let search_limit = std.num.min(sb.len, 0x4000u64)
+    while pfs_pos + 16u64 <= search_limit {
+        if sb[pfs_pos] == 80u8 && sb[pfs_pos + 1u64] == 70u8 && sb[pfs_pos + 2u64] == 83u8 && sb[pfs_pos + 3u64] == 48u8 {
+            found = true
+            break
+        }
+        pfs_pos += 1u64
+    }
+    if !found { return .None }
+    let pfs_slice = sb[pfs_pos..sb.len]
+    let inner_entries = parse_pfs0_bytes(pfs_slice, 0u64, pfs_slice.len) catch {
+        Problem { .. } => return .None
+    }
+    for ie in inner_entries {
+        if ie.name.ends_with(".cnmt") && ie.offset + ie.size <= pfs_slice.len {
+            return parse_cnmt_bytes(pfs_slice[ie.offset..ie.offset + ie.size], entry.name)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// NPDM (main.npdm) parser for Program ID extraction (used by NUP & NX)
+// ---------------------------------------------------------------------------
+
+pub fn parse_npdm_program_id(bytes: [u8]) -> Option<u64> {
+    if bytes.len < 0x80u64 || !std.bytes.starts_with(bytes, "META") { return .None }
+    let aci0_off = std.bytes.load_u32_le(bytes, 0x70u64).to_u64()
+    let aci0_size = std.bytes.load_u32_le(bytes, 0x74u64).to_u64()
+    if aci0_size < 0x18u64 || aci0_off > bytes.len || aci0_size > bytes.len - aci0_off {
+        return .None
+    }
+    if !std.bytes.starts_with(bytes[aci0_off..aci0_off + 4u64], "ACI0") { return .None }
+    let pid = std.bytes.load_u64_le(bytes, aci0_off + 0x10u64)
+    if pid == 0u64 { .None } else { .Some(pid) }
+}

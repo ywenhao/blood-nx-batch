@@ -28,9 +28,14 @@ pub struct Bus {
     cancel_count: std.sync.Atomic<u64>
     cancelled: std.sync.Mutex<Set<u64>>
     scan_epoch: std.sync.Atomic<u64>
+    key_search: KeySearch
 }
 
 pub fn Bus.open(lang: Language) -> Bus {
+    Bus.open_with_keys(lang, KeySearch {})
+}
+
+pub fn Bus.open_with_keys(lang: Language, move key_search: KeySearch) -> Bus {
     Bus {
         lang_code: std.sync.Atomic.new<u64>(if lang == .Chinese { 1u64 } else { 0u64 }),
         requests: std.sync.Channel.new<Request>(0u64),
@@ -38,6 +43,7 @@ pub fn Bus.open(lang: Language) -> Bus {
         cancel_count: std.sync.Atomic.new<u64>(0u64),
         cancelled: std.sync.Mutex.new(Set.new<u64>()),
         scan_epoch: std.sync.Atomic.new<u64>(0u64),
+        key_search: move key_search,
     }
 }
 
@@ -50,7 +56,7 @@ pub fn Bus.set_language(bus: Bus, lang: Language) {
 }
 
 pub fn Bus.release(move bus: Bus) {
-    let Bus { lang_code, requests, events, cancel_count, cancelled, scan_epoch } = move bus
+    let Bus { lang_code, requests, events, cancel_count, cancelled, scan_epoch, key_search: _ } = move bus
     let _ = std.sync.Atomic.into_inner(move lang_code)
     std.sync.Channel.release(move requests)
     std.sync.Channel.release(move events)
@@ -216,9 +222,6 @@ pub fn dispatch(mut s: State, bus: Bus, now: u64) {
             s.rows[i].retry_pending = false
             s.rows[i].job.threads = threads
             s.rows[i].job.level = s.prefs.level
-            if s.rows[i].job.engine != s.engine {
-                s.rows[i].job.engine = s.engine.clone()
-            }
             if s.rows[i].job.out != s.prefs.out {
                 s.rows[i].job.out = s.prefs.out.clone()
             }

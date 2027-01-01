@@ -117,3 +117,25 @@ pub fn bench_validate_ips(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+pub fn bench_aes128_ctr_4k(mut b: std.perf.Bencher) -> u64 {
+    let key: [u8; 16] = [1u8; 16]
+    let ctr_hi: [u8; 8] = [2u8; 8]
+    let aes = Aes128Key.new(key)
+    let buf = Vec.filled<u8>(4096u64, 0xA5u8)
+    let acc = 0u64
+    while b.step() {
+        aes128_ctr_xor(aes, ctr_hi, 0x4000u64, mut buf[0u64..4096u64])
+        acc = acc.wrapping_add(buf[0u64].to_u64())
+    }
+    acc
+}
+
+pub fn bench_crc32c_16k(mut b: std.perf.Bencher) -> u64 {
+    let buf = Vec.filled<u8>(16384u64, 0x5Au8)
+    let acc = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(crc32c(buf.view_of()).to_u64())
+    }
+    acc
+}

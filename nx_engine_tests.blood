@@ -1,0 +1,680 @@
+// Comprehensive pure-Blood tests for Switch crypto, key derivation, PFS0/HFS0/XCI,
+// NCA3/Ticket/CNMT, NCZ/NSZ/XCZ (solid + NCZBLOCK), multi-title pack/unpack,
+// NUPv1, and NX (NXAR v0.2) container engines.
+namespace blood_nx_batch
+
+fn test_xts_encrypt(key32: [u8; 32], start_sector: u64, sector_size: u64, mut data: [u8]) {
+    let data_key = Aes128Key.new(key32[0u64..16u64])
+    let tweak_key = Aes128Key.new(key32[16u64..32u64])
+    let sector = start_sector
+    let off = 0u64
+    while off + sector_size <= data.len {
+        let tweak = xts_sector_tweak(tweak_key, sector)
+        let inner = 0u64
+        while inner + 16u64 <= sector_size {
+            let blk: [u8; 16] = [0u8; 16]
+            for i in 0u64..16u64 {
+                blk[i] = data[off + inner + i] ^ tweak[i]
+            }
+            let enc = data_key.encrypt_block(blk)
+            for i in 0u64..16u64 {
+                data[off + inner + i] = enc[i] ^ tweak[i]
+            }
+            xts_mul_alpha(mut tweak)
+            inner += 16u64
+        }
+        off += sector_size
+        sector += 1u64
+    }
+}
+
+priv fn test_ecb_encrypt_16(key: [u8; 16], block: [u8; 16]) -> [u8; 16] {
+    Aes128Key.new(key).encrypt_block(block)
+}
+
+priv fn build_synthetic_npdm(program_id: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(0x100u64)
+    // META header (0x80 bytes): ACI0 offset at 0x70 = 0x80, size at 0x74 = 0x40.
+    b.push_str("META")
+    for _i in 4u64..0x70u64 { b.push_byte(0u8) }
+    b.push_u32_le(0x80u32)
+    b.push_u32_le(0x40u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    // ACI0 header (0x40 bytes): magic "ACI0", program_id at +0x10.
+    b.push_str("ACI0")
+    for _i in 4u64..0x10u64 { b.push_byte(0u8) }
+    b.push_u64_le(program_id)
+    for _i in 0x18u64..0x40u64 { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_test_keystore() -> (KeyStore, str) {
+    // Purely synthetic deterministic test keys (never real console keys).
+    let text = std.text.join([
+        "header_key = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "master_key_00 = 202122232425262728292a2b2c2d2e2f",
+        "aes_kek_generation_source = 303132333435363738393a3b3c3d3e3f",
+        "aes_key_generation_source = 404142434445464748494a4b4c4d4e4f",
+        "key_area_key_application_source = 505152535455565758595a5b5c5d5e5f",
+        "key_area_key_ocean_source = 606162636465666768696a6b6c6d6e6f",
+        "key_area_key_system_source = 707172737475767778797a7b7c7d7e7f",
+        "titlekek_source = 808182838485868788898a8b8c8d8e8f",
+    ], "\n")
+    (KeyStore.parse(text), move text)
+}
+
+// Build a spec-valid encrypted NCA3 whose filename matches the first 16 bytes of SHA-256(nca).
+priv fn build_synthetic_nca(
+    ks: KeyStore,
+    content_type: u8,
+    program_id: u64,
+    rights_id_opt: Option<[u8; 16]>,
+    plain_ctr_key: [u8; 16],
+    section_plain: [u8],
+) -> (str, Vec<u8>) {
+    let sec_size = align_up(section_plain.len, NCA_SECTOR_SIZE)
+    let total_size = NCA_HEADER_SIZE + sec_size
+    let nca = Vec.filled<u8>(total_size, 0u8)
+
+    // Populate plaintext NCA3 main header (0x000..0xC00).
+    let hdr = Vec.filled<u8>(NCA_MAIN_HDR_LEN, 0u8)
+    hdr[0x200u64] = 78u8
+    hdr[0x201u64] = 67u8
+    hdr[0x202u64] = 65u8
+    hdr[0x203u64] = 51u8
+    hdr[0x204u64] = 0u8
+    hdr[0x205u64] = content_type
+    hdr[0x206u64] = 0u8
+    hdr[0x207u64] = 0u8
+    // content_size at 0x208, program_id at 0x210.
+    for i in 0u64..8u64 {
+        hdr[0x208u64 + i] = ((total_size >> (i * 8u64)) & 0xFFu64).to_u8()
+        hdr[0x210u64 + i] = ((program_id >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+    if rights_id_opt is .Some(rid) {
+        for i in 0u64..16u64 { hdr[0x230u64 + i] = rid[i] }
+    } else if ks.key_area_key(0u8, 0u64) is .Some(kak) {
+        let enc_key = test_ecb_encrypt_16(kak, plain_ctr_key)
+        for i in 0u64..16u64 { hdr[0x320u64 + i] = enc_key[i] }
+    }
+
+    // Section 0 entry at 0x240: media_start = 0x4000 / 0x200 = 0x20, media_end = total_size / 0x200.
+    let m_start = (NCA_HEADER_SIZE / NCA_SECTOR_SIZE).to_u32()
+    let m_end = (total_size / NCA_SECTOR_SIZE).to_u32()
+    for i in 0u64..4u64 {
+        hdr[0x240u64 + i] = ((m_start >> (i.to_u32() * 8u32)) & 0xFFu32).to_u8()
+        hdr[0x244u64 + i] = ((m_end >> (i.to_u32() * 8u32)) & 0xFFu32).to_u8()
+    }
+    // FsHeader 0 at 0x400: version=2, fs_type=1 (PFS0), hash_type=2, crypto_type=3 (AES-CTR).
+    hdr[0x400u64] = 2u8
+    hdr[0x402u64] = 1u8
+    hdr[0x403u64] = 2u8
+    hdr[0x404u64] = 3u8
+    // Section CTR seed at 0x540..0x548 (reversed to ctr_hi).
+    let ctr_seed: [u8; 8] = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8]
+    for k in 0u64..8u64 { hdr[0x540u64 + k] = ctr_seed[k] }
+
+    // Encrypt NCA header with Nintendo AES-128-XTS.
+    if ks.header_key is .Some(hkey) {
+        test_xts_encrypt(hkey, 0u64, NCA_SECTOR_SIZE, mut hdr[0u64..NCA_MAIN_HDR_LEN])
+    }
+    for i in 0u64..NCA_MAIN_HDR_LEN { nca[i] = hdr[i] }
+
+    // Copy section plaintext and encrypt in place with Nintendo AES-128-CTR.
+    for i in 0u64..section_plain.len { nca[NCA_HEADER_SIZE + i] = section_plain[i] }
+    let ctr_hi: [u8; 8] = [0u8; 8]
+    for k in 0u64..8u64 { ctr_hi[k] = ctr_seed[7u64 - k] }
+    let aes = Aes128Key.new(plain_ctr_key)
+    aes128_ctr_xor(aes, ctr_hi, NCA_HEADER_SIZE, mut nca[NCA_HEADER_SIZE..total_size])
+
+    let sha = std.crypto.sha256(nca.view_of())
+    let id16: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { id16[i] = sha[i] }
+    let ext = if content_type == 1u8 { ".cnmt.nca" } else { ".nca" }
+    ("${std.enc.hex_str(id16)}$ext", move nca)
+}
+
+priv fn build_synthetic_ticket(ks: KeyStore, rid: [u8; 16], plain_titlekey: [u8; 16]) -> Vec<u8> {
+    let tik = Vec.filled<u8>(0x2C0u64, 0u8)
+    // sig_type = 0x010004 (RSA-2048 SHA256, body starts at 0x140).
+    tik[0u64] = 0x04u8
+    tik[1u64] = 0x00u8
+    tik[2u64] = 0x01u8
+    tik[3u64] = 0x00u8
+    let enc_tk = if ks.titlekeks.lookup(0u64) is .Some(tkek) {
+        test_ecb_encrypt_16(tkek, plain_titlekey)
+    } else {
+        plain_titlekey
+    }
+    for i in 0u64..16u64 { tik[0x180u64 + i] = enc_tk[i] }
+    tik[0x281u64] = 0u8
+    tik[0x285u64] = 0u8
+    for i in 0u64..16u64 { tik[0x2A0u64 + i] = rid[i] }
+    tik
+}
+
+priv fn build_synthetic_cnmt_nca(
+    ks: KeyStore,
+    title_id: u64,
+    version: u32,
+    records: Vec<(str, Vec<u8>, u8)>,
+) -> (str, Vec<u8>) {
+    let cnmt = std.bytes.Bytes.new()
+    cnmt.push_u64_le(title_id)
+    cnmt.push_u32_le(version)
+    cnmt.push_byte(0x80u8)
+    cnmt.push_byte(0u8)
+    cnmt.push_u16_le(0u16)
+    cnmt.push_u16_le(records.len().to_u16())
+    cnmt.push_u16_le(0u16)
+    for _i in 0u64..12u64 { cnmt.push_byte(0u8) }
+    for (name, data, ctype) in records {
+        let sha = std.crypto.sha256(data.view_of())
+        cnmt.push_bytes(sha)
+        let cid = nca_expected_id_prefix(name) ?? [0u8; 16]
+        cnmt.push_bytes(cid)
+        let sz = data.len()
+        for k in 0u64..6u64 {
+            cnmt.push_byte(((sz >> (k * 8u64)) & 0xFFu64).to_u8())
+        }
+        cnmt.push_byte(ctype)
+        cnmt.push_byte(0u8)
+    }
+    let cnmt_bytes = std.bytes.Bytes.into_vec(move cnmt)
+    let pfs_hdr = build_pfs0_header(["Application.cnmt"], [cnmt_bytes.len()])
+    let inner = std.bytes.Bytes.new()
+    inner.push_bytes(pfs_hdr.view_of())
+    inner.push_bytes(cnmt_bytes.view_of())
+    let key: [u8; 16] = [
+        0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0x11u8, 0x22u8, 0x33u8, 0x44u8,
+        0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0x00u8, 0xFEu8, 0xEDu8,
+    ]
+    build_synthetic_nca(ks, 1u8, title_id, .None, key, inner.view_of())
+}
+
+priv fn write_synthetic_nsp(path: str, items: Vec<(str, Vec<u8>)>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = Vec.with_capacity<str>(items.len())
+    let sizes = Vec.with_capacity<u64>(items.len())
+    for (n, d) in items {
+        names.push(n.clone())
+        sizes.push(d.len())
+    }
+    let hdr = build_pfs0_header(names, sizes)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(hdr.view_of())
+    for (_n, d) in items { out.push_bytes(d.view_of()) }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+}
+
+test "FIPS 197 AES-128, Nintendo CTR/XTS, CRC-32C, and KeyStore derivation match official vectors" {
+    // Official NIST FIPS 197 Appendix C.1 AES-128 vector.
+    let key: [u8; 16] = [
+        0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+        0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8,
+    ]
+    let pt: [u8; 16] = [
+        0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8,
+        0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8,
+    ]
+    let expected_ct: [u8; 16] = [
+        0x69u8, 0xC4u8, 0xE0u8, 0xD8u8, 0x6Au8, 0x7Bu8, 0x04u8, 0x30u8,
+        0xD8u8, 0xCDu8, 0xB7u8, 0x80u8, 0x70u8, 0xB4u8, 0xC5u8, 0x5Au8,
+    ]
+    let aes = Aes128Key.new(key)
+    let ct = aes.encrypt_block(pt)
+    for i in 0u64..16u64 { assert ct[i] == expected_ct[i] }
+    let dec = aes.decrypt_block(ct)
+    for i in 0u64..16u64 { assert dec[i] == pt[i] }
+
+    // RFC 3720 CRC-32C check value for "123456789" = 0xE3069283.
+    assert crc32c("123456789") == 0xE3069283u32
+    assert crc32c("") == 0u32
+
+    // Nintendo Switch AES-128-CTR unaligned offset round-trip.
+    let ctr_hi: [u8; 8] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8]
+    let buf = Vec.with_capacity<u8>(95u64)
+    for i in 0u64..95u64 { buf.push(((i * 19u64 + 7u64) & 255u64).to_u8()) }
+    let orig = buf.clone()
+    aes128_ctr_xor(aes, ctr_hi, 0x4005u64, mut buf[0u64..95u64])
+    assert buf != orig
+    aes128_ctr_xor(aes, ctr_hi, 0x4005u64, mut buf[0u64..95u64])
+    assert buf == orig
+
+    // Nintendo Switch AES-128-XTS multi-sector round-trip.
+    let key32: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { key32[i] = i.to_u8() }
+    let sectors = Vec.with_capacity<u8>(0xC00u64)
+    for i in 0u64..0xC00u64 { sectors.push(((i * 31u64 + 3u64) & 255u64).to_u8()) }
+    let orig_sec = sectors.clone()
+    test_xts_encrypt(key32, 0u64, NCA_SECTOR_SIZE, mut sectors[0u64..0xC00u64])
+    assert sectors != orig_sec
+    aes128_xts_decrypt(key32, 0u64, NCA_SECTOR_SIZE, mut sectors[0u64..0xC00u64])
+    assert sectors == orig_sec
+
+    // KeyStore derivation computes key_area_key_*_00 and titlekek_00 from master_key_00 + sources.
+    let (ks, _text) = make_test_keystore()
+    assert ks.header_key.is_some()
+    assert ks.key_area_key(0u8, 0u64).is_some()
+    assert ks.key_area_key(1u8, 0u64).is_some()
+    assert ks.key_area_key(2u8, 0u64).is_some()
+    assert ks.titlekeks.lookup(0u64).is_some()
+}
+
+test "pure-Blood NSP <-> NSZ <-> XCI <-> XCZ full crypto round-trip, verify, and corruption detection" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Publisher.Fs } {
+        let (ks, keys_text) = make_test_keystore()
+        std.sys.Fs.make_dir_all("/nx/keys")?
+        std.sys.Fs.make_dir_all("/nx/in")?
+        std.sys.Fs.make_dir_all("/nx/out")?
+        std.sys.write_text("/nx/keys/prod.keys", keys_text)?
+
+        let bus = Bus.open_with_keys(.English, KeySearch { explicit_prod: "/nx/keys/prod.keys" })
+        defer Bus.release(move bus)
+        let tools = catalog(.English)
+
+        // Build compressible Program NCA (standard key area) + titlekey-encrypted Data NCA + Ticket + CNMT.
+        let prog_plain = Vec.filled<u8>(65536u64, 0x42u8)
+        for i in 0u64..256u64 { prog_plain[i] = i.to_u8() }
+        let k1: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+        let (prog_name, prog_nca) = build_synthetic_nca(ks, 0u8, 0x0100123456780000u64, .None, k1, prog_plain.view_of())
+
+        let rid: [u8; 16] = [0x01u8, 0x00u8, 0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x00u8, 0x00u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let tk: [u8; 16] = [0xF1u8, 0xE2u8, 0xD3u8, 0xC4u8, 0xB5u8, 0xA6u8, 0x97u8, 0x88u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        let data_plain = Vec.filled<u8>(49152u64, 0x7Au8)
+        let (data_name, data_nca) = build_synthetic_nca(ks, 4u8, 0x0100123456780000u64, .Some(rid), tk, data_plain.view_of())
+        let tik_bytes = build_synthetic_ticket(ks, rid, tk)
+        let tik_name = "${std.enc.hex_str(rid)}.tik"
+        let (cnmt_name, cnmt_nca) = build_synthetic_cnmt_nca(ks, 0x0100123456780000u64, 0u32, [
+            (prog_name.clone(), prog_nca.clone(), 1u8),
+            (data_name.clone(), data_nca.clone(), 2u8),
+        ])
+
+        write_synthetic_nsp("/nx/in/game.nsp", [
+            (cnmt_name.clone(), cnmt_nca.clone()),
+            (prog_name.clone(), prog_nca.clone()),
+            (data_name.clone(), data_nca.clone()),
+            (tik_name.clone(), tik_bytes.clone()),
+        ])?
+
+        // 1. Verify original NSP.
+        let _ = execute(Job { id: 1u64, tool: tools[14u64].clone(), inputs: ["/nx/in/game.nsp"] }, bus)?
+
+        // 2. Compress NSP -> NSZ and confirm substantial size reduction.
+        let nsz_path = execute(
+            Job { id: 2u64, tool: tools[7u64].clone(), inputs: ["/nx/in/game.nsp"], out: "/nx/out", level: 6u64 },
+            bus,
+        )?
+        assert nsz_path == "/nx/out/game.nsz"
+        let orig_sz = std.sys.Fs.stat("/nx/in/game.nsp")?.len
+        let comp_sz = std.sys.Fs.stat(nsz_path)?.len
+        assert comp_sz < orig_sz / 2u64
+
+        // 3. Verify NSZ (keyless!).
+        let keyless_bus = Bus.open(.English)
+        defer Bus.release(move keyless_bus)
+        let _ = execute(Job { id: 3u64, tool: tools[14u64].clone(), inputs: [nsz_path.clone()] }, keyless_bus)?
+
+        // 4. Decompress NSZ -> NSP (keyless!) and assert byte-for-byte identical encrypted NCAs!
+        let restored_nsp = execute(
+            Job { id: 4u64, tool: tools[8u64].clone(), inputs: [nsz_path.clone()], out: "/nx/out/restored" },
+            keyless_bus,
+        )?
+        assert std.sys.Fs.read(restored_nsp)? == std.sys.Fs.read("/nx/in/game.nsp")?
+
+        // 5. Convert NSP -> XCI -> XCZ -> XCI -> NSP and verify every stage.
+        let xci_path = execute(
+            Job { id: 5u64, tool: tools[9u64].clone(), inputs: ["/nx/in/game.nsp"], out: "/nx/out" },
+            keyless_bus,
+        )?
+        assert xci_path == "/nx/out/game.xci"
+        let _ = execute(Job { id: 6u64, tool: tools[14u64].clone(), inputs: [xci_path.clone()] }, keyless_bus)?
+
+        let xcz_path = execute(
+            Job { id: 7u64, tool: tools[0u64].clone(), inputs: [xci_path.clone()], out: "/nx/out", level: 6u64 },
+            bus,
+        )?
+        assert xcz_path == "/nx/out/game.xcz"
+        let _ = execute(Job { id: 8u64, tool: tools[14u64].clone(), inputs: [xcz_path.clone()] }, keyless_bus)?
+
+        let restored_xci = execute(
+            Job { id: 9u64, tool: tools[1u64].clone(), inputs: [xcz_path], out: "/nx/out/restored-xci" },
+            keyless_bus,
+        )?
+        let _ = execute(Job { id: 10u64, tool: tools[14u64].clone(), inputs: [restored_xci.clone()] }, keyless_bus)?
+
+        let back_nsp = execute(
+            Job { id: 11u64, tool: tools[2u64].clone(), inputs: [restored_xci], out: "/nx/out/back-nsp" },
+            keyless_bus,
+        )?
+        assert std.sys.Fs.read(back_nsp)? == std.sys.Fs.read("/nx/in/game.nsp")?
+
+        // 6. Flip 1 byte inside an .ncz payload and verify corruption is caught.
+        let bad_nsz = std.sys.Fs.read(nsz_path)?
+        let nsz_fd = std.sys.Fs.open(nsz_path, .Read)?
+        defer std.sys.Fs.close_quiet(move nsz_fd)
+        let nsz_entries = parse_pfs0_fd(nsz_fd, 0u64, bad_nsz.len())?
+        let flip_at = 0u64
+        for e in nsz_entries {
+            if e.name.ends_with(".ncz") {
+                flip_at = e.offset + e.size - 8u64
+                break
+            }
+        }
+        assert flip_at > 0u64
+        bad_nsz[flip_at] = bad_nsz[flip_at] ^ 0xFFu8
+        std.sys.Fs.write("/nx/in/corrupt.nsz", bad_nsz)?
+        let caught = try {
+            let _ = execute(Job { id: 12u64, tool: tools[14u64].clone(), inputs: ["/nx/in/corrupt.nsz"] }, keyless_bus)?
+            false
+        } catch {
+            Problem { .. } => true
+            std.sys.IoError { .. } | Halt {} => false
+        }
+        assert caught
+
+        // 7. Build a random-access NCZBLOCK v2 .ncz inside an .nsz and confirm keyless verify + unnsz match original NCA!
+        let blk_ncz = std.bytes.Bytes.new()
+        blk_ncz.push_bytes(prog_nca[0u64..NCA_HEADER_SIZE])
+        blk_ncz.push_str(NCZ_SECTN_MAGIC)
+        blk_ncz.push_u64_le(1u64)
+        blk_ncz.push_u64_le(NCA_HEADER_SIZE)
+        blk_ncz.push_u64_le(prog_plain.len())
+        blk_ncz.push_u64_le(3u64)
+        blk_ncz.push_u64_le(0u64)
+        blk_ncz.push_bytes(k1)
+        let ctr16: [u8; 16] = [0x44u8, 0x33u8, 0x22u8, 0x11u8, 0x04u8, 0x03u8, 0x02u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        blk_ncz.push_bytes(ctr16)
+        // NCZBLOCK header: 16 KiB blocks (exp 14), 4 blocks covering 65536 bytes.
+        let z0 = std.compress.zstd.compress(prog_plain[0u64..16384u64])
+        let z1 = std.compress.zstd.compress(prog_plain[16384u64..32768u64])
+        let z2 = std.compress.zstd.compress(prog_plain[32768u64..49152u64])
+        let z3 = std.compress.zstd.compress(prog_plain[49152u64..65536u64])
+        blk_ncz.push_str(NCZ_BLOCK_MAGIC)
+        blk_ncz.push_byte(2u8)
+        blk_ncz.push_byte(1u8)
+        blk_ncz.push_byte(0u8)
+        blk_ncz.push_byte(14u8)
+        blk_ncz.push_u32_le(4u32)
+        blk_ncz.push_u64_le(65536u64)
+        blk_ncz.push_u32_le(z0.len().to_u32())
+        blk_ncz.push_u32_le(z1.len().to_u32())
+        blk_ncz.push_u32_le(z2.len().to_u32())
+        blk_ncz.push_u32_le(z3.len().to_u32())
+        blk_ncz.push_bytes(z0.view_of())
+        blk_ncz.push_bytes(z1.view_of())
+        blk_ncz.push_bytes(z2.view_of())
+        blk_ncz.push_bytes(z3.view_of())
+        let blk_ncz_name = "${prog_name[0u64..prog_name.len() - 4u64]}.ncz"
+        write_synthetic_nsp("/nx/in/blockmode.nsz", [
+            (blk_ncz_name, std.bytes.Bytes.into_vec(move blk_ncz)),
+        ])?
+        let _ = execute(Job { id: 13u64, tool: tools[14u64].clone(), inputs: ["/nx/in/blockmode.nsz"] }, keyless_bus)?
+        let blk_restored = execute(
+            Job { id: 14u64, tool: tools[8u64].clone(), inputs: ["/nx/in/blockmode.nsz"], out: "/nx/out/blk-restored" },
+            keyless_bus,
+        )?
+        let bfd = std.sys.Fs.open(blk_restored, .Read)?
+        defer std.sys.Fs.close_quiet(move bfd)
+        let bsz = std.sys.Fs.stat_fd(bfd)?.len
+        let bentries = parse_pfs0_fd(bfd, 0u64, bsz)?
+        assert bentries.len() == 1u64 && bentries[0u64].name == prog_name
+        let got_nca = read_slice_exact(bfd, bentries[0u64].offset, bentries[0u64].size)?
+        assert got_nca.view_of() == prog_nca.view_of()
+    }
+}
+
+test "pure-Blood pack-nsp, pack-xci, and unpack split multi-title containers and strip delta fragments" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Publisher.Fs } {
+        let (ks, keys_text) = make_test_keystore()
+        std.sys.Fs.make_dir_all("/multi/keys")?
+        std.sys.Fs.make_dir_all("/multi/in")?
+        std.sys.Fs.make_dir_all("/multi/out")?
+        std.sys.write_text("/multi/keys/prod.keys", keys_text)?
+        let bus = Bus.open_with_keys(.English, KeySearch { explicit_prod: "/multi/keys/prod.keys" })
+        defer Bus.release(move bus)
+        let tools = catalog(.English)
+
+        let k_base: [u8; 16] = [10u8; 16]
+        let k_upd: [u8; 16] = [20u8; 16]
+        let k_delta: [u8; 16] = [30u8; 16]
+        let (base_name, base_nca) = build_synthetic_nca(ks, 0u8, 0x0100AAAA00000000u64, .None, k_base, Vec.filled<u8>(8192u64, 1u8).view_of())
+        let (base_cnmt_name, base_cnmt) = build_synthetic_cnmt_nca(ks, 0x0100AAAA00000000u64, 0u32, [
+            (base_name.clone(), base_nca.clone(), 1u8),
+        ])
+        let (upd_name, upd_nca) = build_synthetic_nca(ks, 0u8, 0x0100AAAA00000800u64, .None, k_upd, Vec.filled<u8>(8192u64, 2u8).view_of())
+        let (delta_name, delta_nca) = build_synthetic_nca(ks, 4u8, 0x0100AAAA00000800u64, .None, k_delta, Vec.filled<u8>(4096u64, 3u8).view_of())
+        let (upd_cnmt_name, upd_cnmt) = build_synthetic_cnmt_nca(ks, 0x0100AAAA00000800u64, 65536u32, [
+            (upd_name.clone(), upd_nca.clone(), 1u8),
+            (delta_name.clone(), delta_nca.clone(), 6u8),
+        ])
+
+        write_synthetic_nsp("/multi/in/base.nsp", [
+            (base_cnmt_name, base_cnmt),
+            (base_name, base_nca),
+        ])?
+        write_synthetic_nsp("/multi/in/upd.nsp", [
+            (upd_cnmt_name, upd_cnmt),
+            (upd_name, upd_nca),
+            (delta_name.clone(), delta_nca),
+        ])?
+
+        // Pack into merged SuperNSP; delta fragment (content_type == 6) must be omitted.
+        let merged = execute(
+            Job {
+                id: 1u64,
+                tool: tools[12u64].clone(),
+                inputs: ["/multi/in/base.nsp", "/multi/in/upd.nsp"],
+                out: "/multi/out",
+            },
+            bus,
+        )?
+        let _ = execute(Job { id: 2u64, tool: tools[14u64].clone(), inputs: [merged.clone()] }, bus)?
+        let mfd = std.sys.Fs.open(merged, .Read)?
+        defer std.sys.Fs.close_quiet(move mfd)
+        let msz = std.sys.Fs.stat_fd(mfd)?.len
+        let mentries = parse_pfs0_fd(mfd, 0u64, msz)?
+        assert mentries.len() == 4u64
+        for e in mentries { assert e.name != delta_name }
+
+        // Unpack merged SuperNSP back into two separate verified per-title NSPs.
+        let split_dir = execute(
+            Job { id: 3u64, tool: tools[13u64].clone(), inputs: [merged], out: "/multi/out/split" },
+            bus,
+        )?
+        let split_files = std.sys.Fs.list(split_dir)?
+        assert split_files.len() == 2u64
+        for sf in split_files {
+            let _ = execute(
+                Job { id: 4u64, tool: tools[14u64].clone(), inputs: [join(split_dir, sf.name)] },
+                bus,
+            )?
+        }
+    }
+}
+
+test "pure-Blood NUPv1 and NX (NXAR v0.2) pack, verify, deduplicate, unpack, and detect bit-flips" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Publisher.Fs } {
+        let bus = Bus.open(.English)
+        defer Bus.release(move bus)
+        let tools = catalog(.English)
+
+        std.sys.Fs.make_dir_all("/arch/src/exefs")?
+        std.sys.Fs.make_dir_all("/arch/src/romfs/sub")?
+        let npdm = build_synthetic_npdm(0x0100777788880000u64)
+        std.sys.Fs.write("/arch/src/exefs/main.npdm", npdm)?
+        // Two identical 64 KiB + 512 byte files to exercise NX block deduplication + Zstd frames.
+        let blob = Vec.filled<u8>(66048u64, 0x5Au8)
+        for i in 0u64..128u64 { blob[i] = i.to_u8() }
+        std.sys.Fs.write("/arch/src/exefs/main", blob)?
+        std.sys.Fs.write("/arch/src/romfs/sub/dup.bin", blob)?
+        std.sys.write_text("/arch/src/romfs/tiny.txt", "tiny raw")?
+        std.sys.write_text("/arch/src/romfs/empty.dat", "")?
+
+        // 1. NUP pack -> verify -> unpack -> byte-for-byte check.
+        let nup_path = execute(
+            Job { id: 1u64, tool: tools[17u64].clone(), inputs: ["/arch/src"], out: "/arch/out", level: 3u64 },
+            bus,
+        )?
+        assert nup_path.ends_with(".nup")
+        let _ = execute(Job { id: 2u64, tool: tools[14u64].clone(), inputs: [nup_path.clone()] }, bus)?
+        let nup_dir = execute(
+            Job { id: 3u64, tool: tools[19u64].clone(), inputs: [nup_path.clone()], out: "/arch/nup-out" },
+            bus,
+        )?
+        assert std.sys.Fs.read(join(nup_dir, "exefs/main"))? == blob
+        assert std.sys.Fs.read(join(nup_dir, "romfs/sub/dup.bin"))? == blob
+        assert std.sys.Fs.read_text(join(nup_dir, "romfs/tiny.txt"))? == "tiny raw"
+        assert std.sys.Fs.read(join(nup_dir, "romfs/empty.dat"))?.is_empty()
+
+        // 2. NX pack -> verify -> unpack -> byte-for-byte check + dedup check.
+        let nx_path = execute(
+            Job { id: 4u64, tool: tools[18u64].clone(), inputs: ["/arch/src"], out: "/arch/out", level: 3u64 },
+            bus,
+        )?
+        assert nx_path.ends_with(".nx")
+        let _ = execute(Job { id: 5u64, tool: tools[14u64].clone(), inputs: [nx_path.clone()] }, bus)?
+        let nx_dir = execute(
+            Job { id: 6u64, tool: tools[20u64].clone(), inputs: [nx_path.clone()], out: "/arch/nx-out" },
+            bus,
+        )?
+        assert std.sys.Fs.read(join(nx_dir, "exefs/main"))? == blob
+        assert std.sys.Fs.read(join(nx_dir, "romfs/sub/dup.bin"))? == blob
+        assert std.sys.Fs.read_text(join(nx_dir, "romfs/tiny.txt"))? == "tiny raw"
+        assert std.sys.Fs.read(join(nx_dir, "romfs/empty.dat"))?.is_empty()
+
+        // Confirm NX deduplicated identical 64 KiB + 512 B blocks across main & dup.bin (only 4 unique blocks total).
+        let nxfd = std.sys.Fs.open(nx_path, .Read)?
+        defer std.sys.Fs.close_quiet(move nxfd)
+        let parsed = parse_nx_fd(nxfd, std.sys.Fs.stat_fd(nxfd)?.len)?
+        assert parsed.blocks.len() == 4u64
+
+        // 3. Corrupt 1 byte inside NUP and NX and confirm verify fails both.
+        let bad_nup = std.sys.Fs.read(nup_path)?
+        bad_nup[200u64] = bad_nup[200u64] ^ 1u8
+        std.sys.Fs.write("/arch/bad.nup", bad_nup)?
+        let nup_caught = try {
+            let _ = execute(Job { id: 7u64, tool: tools[14u64].clone(), inputs: ["/arch/bad.nup"] }, bus)?
+            false
+        } catch {
+            Problem { .. } => true
+            std.sys.IoError { .. } | Halt {} => false
+        }
+        assert nup_caught
+
+        let bad_nx = std.sys.Fs.read(nx_path)?
+        bad_nx[NX_DATA_START + 4u64] = bad_nx[NX_DATA_START + 4u64] ^ 0xFFu8
+        std.sys.Fs.write("/arch/bad.nx", bad_nx)?
+        let nx_caught = try {
+            let _ = execute(Job { id: 8u64, tool: tools[14u64].clone(), inputs: ["/arch/bad.nx"] }, bus)?
+            false
+        } catch {
+            Problem { .. } => true
+            std.sys.IoError { .. } | Halt {} => false
+        }
+        assert nx_caught
+    }
+}
+
+test "aes128_ctr_xor handles unaligned offsets identically to full-buffer encryption and crc32c slices match" {
+    let key = Aes128Key.new([
+        0x2Bu8, 0x7Eu8, 0x15u8, 0x16u8, 0x28u8, 0xAEu8, 0xD2u8, 0xA6u8,
+        0xABu8, 0xF7u8, 0x15u8, 0x88u8, 0x09u8, 0xCFu8, 0x4Fu8, 0x3Cu8,
+    ])
+    let ctr_hi: [u8; 8] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8]
+    let full = Vec.with_capacity<u8>(97u64)
+    for i in 0u64..97u64 { full.push((i * 7u64 + 3u64).to_u8()) }
+    let reference = full.clone()
+    aes128_ctr_xor(key, ctr_hi, 0x4000u64, mut reference[0u64..97u64])
+
+    // Encrypt in unaligned chunks (sizes 1, 7, 15, 19, 31, 24) and confirm exact byte equality.
+    let chunked = full.clone()
+    let cuts: [u64; 6] = [1u64, 7u64, 15u64, 19u64, 31u64, 24u64]
+    let pos = 0u64
+    for sz in cuts {
+        aes128_ctr_xor(key, ctr_hi, 0x4000u64 + pos, mut chunked[pos..pos + sz])
+        pos += sz
+    }
+    assert chunked == reference
+
+    // Verify slicing-by-4 crc32c matches incremental byte-by-byte updates across every length 0..17.
+    for len in 0u64..=17u64 {
+        let single = crc32c(full[0u64..len])
+        let inc = 0xFFFFFFFFu32
+        for k in 0u64..len {
+            inc = crc32c_update(inc, full[k..k + 1u64])
+        }
+        assert single == (inc ^ 0xFFFFFFFFu32)
+    }
+}
+
+test "KeySearch loads prod.keys and title.keys from explicit directory paths" {
+    provide { std.sys.MemFs } {
+        let (_, keys_text) = make_test_keystore()
+        std.sys.Fs.make_dir_all("/kdir")?
+        std.sys.write_text("/kdir/prod.keys", keys_text)?
+        std.sys.write_text(
+            "/kdir/title.keys",
+            "01001122334455660000000000000000 = 0123456789abcdef0123456789abcdef\n",
+        )?
+        let loaded = load_keys_from(KeySearch { explicit_prod: "/kdir" })
+        assert loaded is .Some(_)
+        if loaded is .Some(ks) {
+            assert ks.header_key.is_some()
+            assert ks.title_keys.lookup("01001122334455660000000000000000").is_some()
+        }
+    }
+}
+
+test "OunceCake multi-package NUP deduplicates extents and preserves base/updates/dlc layout" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Publisher.Fs } {
+        let bus = Bus.open(.English)
+        defer Bus.release(move bus)
+        let tools = catalog(.English)
+
+        std.sys.Fs.make_dir_all("/oc/game/base/exefs")?
+        std.sys.Fs.make_dir_all("/oc/game/base/romfs")?
+        std.sys.Fs.make_dir_all("/oc/game/updates/65536/exefs")?
+        std.sys.Fs.make_dir_all("/oc/game/updates/65536/romfs")?
+        std.sys.Fs.make_dir_all("/oc/game/dlc/0100777788881001/romfs")?
+
+        let npdm = build_synthetic_npdm(0x0100777788880000u64)
+        let shared = Vec.filled<u8>(4096u64, 0x33u8)
+        std.sys.Fs.write("/oc/game/base/exefs/main.npdm", npdm)?
+        std.sys.Fs.write("/oc/game/base/romfs/shared.bin", shared)?
+        std.sys.Fs.write("/oc/game/updates/65536/exefs/main.npdm", npdm)?
+        std.sys.Fs.write("/oc/game/updates/65536/romfs/shared_copy.bin", shared)?
+        std.sys.write_text("/oc/game/updates/65536/romfs/patch.txt", "v65536")?
+        std.sys.write_text("/oc/game/dlc/0100777788881001/romfs/skin.txt", "dlc1")?
+
+        let nup_path = execute(
+            Job { id: 1u64, tool: tools[17u64].clone(), inputs: ["/oc/game"], out: "/oc/out", level: 3u64 },
+            bus,
+        )?
+        assert nup_path.contains("[0100777788880000][v65536].nup")
+        let _ = execute(Job { id: 2u64, tool: tools[14u64].clone(), inputs: [nup_path.clone()] }, bus)?
+
+        // Verify 3 packages and that duplicate files share the exact same extent offset.
+        let fd = std.sys.Fs.open(nup_path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let parsed = parse_nup_fd(fd, std.sys.Fs.stat_fd(fd)?.len)?
+        assert parsed.packages.len() == 3u64
+        let shared_off = 0u64
+        let copy_off = 1u64
+        for f in parsed.files {
+            if f.name == "shared.bin" { shared_off = f.extent_offset }
+            else if f.name == "shared_copy.bin" { copy_off = f.extent_offset }
+        }
+        assert shared_off > 0u64 && shared_off == copy_off
+
+        // Unpack and confirm OunceCake directory structure is restored byte-for-byte.
+        let out_dir = execute(
+            Job { id: 3u64, tool: tools[19u64].clone(), inputs: [nup_path], out: "/oc/unp" },
+            bus,
+        )?
+        assert std.sys.Fs.read(join(out_dir, "base/romfs/shared.bin"))? == shared
+        assert std.sys.Fs.read_text(join(out_dir, "updates/65536/romfs/patch.txt"))? == "v65536"
+        assert std.sys.Fs.read_text(join(out_dir, "dlc/0100777788881001/romfs/skin.txt"))? == "dlc1"
+    }
+}

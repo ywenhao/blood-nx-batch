@@ -113,7 +113,7 @@ pub fn main() -> u8 {
         if is_cli && args[0u64] == "--screenshot" {
             return run_screenshot(mut state, args)
         }
-        let bus = Bus.open(state.lang)
+        let bus = Bus.open_with_keys(state.lang, capture_key_search())
         defer Bus.release(move bus)
         if is_cli {
             let workers = cli_worker_count(args)
@@ -146,7 +146,7 @@ pub fn main() -> u8 {
     }
 }
 
-fn worker(bus: Bus) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Publisher } {
+fn worker(bus: Bus) needs { std.sys.Fs, std.sys.Clock, Publisher } {
     while !bus.requests.is_closed() {
         let req = bus.requests.recv() ?? return
         match move req {

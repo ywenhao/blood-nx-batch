@@ -26,9 +26,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-19 lld-19 lld patchelf curl unzip libwayland-dev libxcb1-dev \
+          sudo apt-get install -y clang-19 lld-19 lld patchelf curl unzip xz-utils libwayland-dev libxcb1-dev \
             libxcb-randr0-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev \
-            libfontconfig1-dev libdbus-1-dev libvulkan1 mesa-vulkan-drivers fonts-noto-cjk libwebkit2gtk-4.1-0
+            libfontconfig1-dev libdbus-1-dev libvulkan1 mesa-vulkan-drivers fonts-noto-cjk
           echo "BLOOD_CC=/usr/bin/clang-19" >> "$GITHUB_ENV"
       - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.30
         with:
@@ -55,7 +55,7 @@ jobs:
         run: |
           set -eu
           mkdir -p build
-          blood build --frozen --release --opt 3 --lto thin -o build/blood-nx-batch
+          blood build --frozen --release --opt z --lto full -o build/blood-nx-batch
           blood run scripts/portable.blood
           unpacked="$RUNNER_TEMP/unpacked"
           mkdir -p "$unpacked"
@@ -63,10 +63,10 @@ jobs:
             ditto -x -k dist/blood-nx-batch-*.zip "$unpacked"
             app=("$unpacked"/blood-nx-batch-*/"Blood NX Batch.app/Contents/MacOS/blood-nx-batch")
           else
-            tar -xzf dist/blood-nx-batch-*.tar.gz -C "$unpacked"
+            tar -xJf dist/blood-nx-batch-*.tar.xz -C "$unpacked"
             app=("$unpacked"/blood-nx-batch-*/blood-nx-batch)
           fi
-          blood run tests/roundtrip.blood -- "${app[0]}" --engine
+          blood run tests/roundtrip.blood -- "${app[0]}"
           if [[ "$RUNNER_OS" == Linux ]]; then
             "${app[0]}" --screenshot build/window-dark.png --theme dark --accent red
             "${app[0]}" --screenshot build/window-light.png --theme light --accent red
@@ -77,7 +77,7 @@ jobs:
           if-no-files-found: error
           path: |
             dist/*.zip
-            dist/*.tar.gz
+            dist/*.tar.xz
             build/window-*.png
 
   windows-cross:
@@ -141,7 +141,7 @@ jobs:
         run: |
           $unpacked = Join-Path $env:RUNNER_TEMP 'unpacked'
           Expand-Archive dist/blood-nx-batch-windows-x86_64.zip -DestinationPath $unpacked
-          blood run tests/roundtrip.blood -- "$unpacked\blood-nx-batch-windows-x86_64\blood-nx-batch.exe" --engine
+          blood run tests/roundtrip.blood -- "$unpacked\blood-nx-batch-windows-x86_64\blood-nx-batch.exe"
       - uses: actions/upload-artifact@v4
         with:
           name: blood-nx-batch-windows-2025

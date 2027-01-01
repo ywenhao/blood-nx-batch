@@ -45,7 +45,7 @@ fn run(app: str, move args: Vec<str>, expected: u8) -> str
 fn environment(move overrides: Vec<str>) -> Vec<str> needs { std.sys.Env } {
     for (key, value) in std.sys.Env.vars() {
         if key == "LANGUAGE" || key == "LC_ALL" || key == "LC_MESSAGES" || key == "LANG" ||
-            key == "BLOOD_NX_BATCH_ENGINE" || key == "NX_BATCH_ENGINE" ||
+            key == "BLOOD_NX_BATCH_KEYS" || key == "BLOOD_NX_BATCH_TITLE_KEYS" ||
             key == "NX_TEST_SHAPE" || key.is_empty() {
             continue
         }
@@ -56,9 +56,9 @@ fn environment(move overrides: Vec<str>) -> Vec<str> needs { std.sys.Env } {
 
 fn version_and_help(app: str) needs { std.sys.Process } fails { std.sys.IoError } {
     let ver = execute(app, ["--version"], 0u8, .None)?
-    check(ver.contains("blood-nx-batch 0.2.1"), "Unexpected --version output: $ver")?
+    check(ver.contains("blood-nx-batch 0.3.0"), "Unexpected --version output: $ver")?
     let short_ver = execute(app, ["-V"], 0u8, .None)?
-    check(short_ver.contains("blood-nx-batch 0.2.1"), "Unexpected -V output: $short_ver")?
+    check(short_ver.contains("blood-nx-batch 0.3.0"), "Unexpected -V output: $short_ver")?
     let help = execute(app, ["--help"], 0u8, .None)?
     check(help.contains("blood-nx-batch --run"), "Unexpected --help output: $help")?
 }
@@ -267,48 +267,6 @@ fn external_parts(app: str, root: str)
     empty("$root/gap")?
 }
 
-// Run this same executable as a converter that reports success despite
-// producing unusable output. This also works on Windows without a shell.
-fn fake_engine(args: Vec<str>)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    let shape = std.sys.Env.var("NX_TEST_SHAPE") ?? fail std.sys.io(.Invalid, "NX_TEST_SHAPE")
-    for i in 1u64..args.len() {
-        if args[i - 1u64] != "-o" { continue }
-        let dir = args[i]
-        match shape {
-            "extra" => {
-                std.sys.write_text("$dir/one.log", "")?
-                std.sys.write_text("$dir/two.log", "")?
-            }
-            "folder" => std.sys.Fs.make_dir_all("$dir/input.nsz")?
-            "empty" => std.sys.write_text("$dir/input.nsz", "")?
-            _ => fail std.sys.io(.Invalid, shape)
-        }
-        std.sys.Stdio.write_out("{\"type\":\"complete\",\"result\":\"ok\"}\n")?
-        std.sys.Stdio.write_out("{\"type\":\"summary\",\"success\":true}\n")?
-        return
-    }
-    fail std.sys.io(.Invalid, "Missing converter output path")
-}
-
-fn invalid_output(app: str, root: str)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    let program = std.sys.Process.self_path()?
-    for shape in ["empty", "folder", "extra"] {
-        let out = "$root/invalid-$shape"
-        let env = environment(["BLOOD_NX_BATCH_ENGINE=$program", "NX_TEST_SHAPE=$shape"])
-        let args: Vec<str> = ["--run", "nsz", "--out", out.clone(), "$root/readable.nsp"]
-        let log = execute(app, move args, 1u8, .Some(move env))?
-        let rejected = if shape == "empty" {
-            log.contains("empty file") || log.contains("空文件")
-        } else {
-            log.contains("requested format") || log.contains("格式不符")
-        }
-        check(rejected, "Unexpected converter result for $shape\n$log")?
-        empty(out)?
-    }
-}
-
 fn inspect(dir: str, mut mains: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     for entry in std.sys.Fs.list(dir)? {
         let path = "$dir/${entry.name}"
@@ -321,39 +279,90 @@ fn inspect(dir: str, mut mains: Vec<str>) needs { std.sys.Fs } fails { std.sys.I
     }
 }
 
-fn engine(app: str, root: str)
+fn synthetic_npdm(program_id: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(0x100u64)
+    b.push_str("META")
+    for _i in 4u64..0x70u64 { b.push_byte(0u8) }
+    b.push_u32_le(0x80u32)
+    b.push_u32_le(0x40u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_str("ACI0")
+    for _i in 4u64..0x10u64 { b.push_byte(0u8) }
+    b.push_u64_le(program_id)
+    for _i in 0x18u64..0x40u64 { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn native_archives(app: str, root: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
     let folder = "$root/homebrew"
     std.sys.Fs.make_dir_all("$folder/exefs")?
     let data = std.sys.Random.bytes(200u64) ?? fail std.sys.io(.Invalid, "Random test data")
-    data.append_move(Vec.filled<u8>(1048576u64, 0u8))
+    data.append_move(Vec.filled<u8>(262144u64, 0u8))
     std.sys.Fs.write("$folder/exefs/main", data)?
+    std.sys.Fs.write("$folder/exefs/main.npdm", synthetic_npdm(0x0100112233440000u64))?
+
+    // Nested output inside source folder must be rejected.
     let _ = run(app, ["nup", "--out", "$folder/nested", folder.clone()], 1u8)?
     check(!std.sys.Fs.exists("$folder/nested")?, "Nested output was created")?
-    let out = "$root/packages"
-    let _ = run(app, ["nup", "--level", "3", "--out", out.clone(), folder], 0u8)?
-    let files = std.sys.Fs.list(out)?
-    check(files.len() == 1u64 && files[0u64].name.ends_with(".nup"), "Expected a single NUP archive")?
-    let file = "$out/${files[0u64].name}"
-    let _ = run(app, ["verify", file.clone()], 0u8)?
-    let _ = run(app, ["unnup", "--out", "$root/restored", file], 0u8)?
-    let mains = Vec.new<str>()
-    inspect("$root/restored", mut mains)?
-    check(mains.len() == 1u64, "Expected a single restored main")?
-    content(mains[0u64], data)?
+
+    // Pure-Blood NUP: pack -> verify -> unpack -> byte-for-byte check.
+    let nup_out = "$root/nup-packages"
+    let _ = run(app, ["nup", "--level", "3", "--out", nup_out.clone(), folder.clone()], 0u8)?
+    let nup_files = std.sys.Fs.list(nup_out)?
+    check(nup_files.len() == 1u64 && nup_files[0u64].name.ends_with(".nup"), "Expected a single NUP archive")?
+    let nup_file = "$nup_out/${nup_files[0u64].name}"
+    let _ = run(app, ["verify", nup_file.clone()], 0u8)?
+    let _ = run(app, ["unnup", "--out", "$root/nup-restored", nup_file], 0u8)?
+    let nup_mains = Vec.new<str>()
+    inspect("$root/nup-restored", mut nup_mains)?
+    check(nup_mains.len() == 1u64, "Expected a single restored NUP main")?
+    content(nup_mains[0u64], data)?
+
+    // Pure-Blood NX: pack -> verify -> unpack -> byte-for-byte check.
+    let nx_out = "$root/nx-packages"
+    let _ = run(app, ["nx", "--level", "3", "--out", nx_out.clone(), folder], 0u8)?
+    let nx_files = std.sys.Fs.list(nx_out)?
+    check(nx_files.len() == 1u64 && nx_files[0u64].name.ends_with(".nx"), "Expected a single NX archive")?
+    let nx_file = "$nx_out/${nx_files[0u64].name}"
+    let _ = run(app, ["verify", nx_file.clone()], 0u8)?
+    let _ = run(app, ["unnx", "--out", "$root/nx-restored", nx_file], 0u8)?
+    let nx_mains = Vec.new<str>()
+    inspect("$root/nx-restored", mut nx_mains)?
+    check(nx_mains.len() == 1u64, "Expected a single restored NX main")?
+    content(nx_mains[0u64], data)?
+
+    // Pure-Blood NSP <-> XCI container round-trip and verification.
+    let pfs = std.bytes.Bytes.new()
+    let payload = std.bytes.of_str("blood native container payload 1234567890")
+    let name = "demo.bin"
+    let str_len = 16u32
+    pfs.push_str("PFS0")
+    pfs.push_u32_le(1u32)
+    pfs.push_u32_le(str_len)
+    pfs.push_u32_le(0u32)
+    pfs.push_u64_le(0u64)
+    pfs.push_u64_le(payload.len())
+    pfs.push_u32_le(0u32)
+    pfs.push_u32_le(0u32)
+    pfs.push_str(name)
+    for _i in name.len()..str_len.to_u64() { pfs.push_byte(0u8) }
+    pfs.push_bytes(payload.view_of())
+    let sample_nsp = "$root/demo.nsp"
+    std.sys.Fs.write(sample_nsp, std.bytes.Bytes.into_vec(move pfs))?
+    let _ = run(app, ["verify", sample_nsp.clone()], 0u8)?
+    let _ = run(app, ["nsp-xci", "--out", "$root/conv-xci", sample_nsp], 0u8)?
+    let xci_file = "$root/conv-xci/demo.xci"
+    let _ = run(app, ["verify", xci_file.clone()], 0u8)?
+    let _ = run(app, ["xci-nsp", "--out", "$root/conv-nsp", xci_file], 0u8)?
+    let _ = run(app, ["verify", "$root/conv-nsp/demo.nsp"], 0u8)?
 }
 
 fn suite(args: Vec<str>)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random }
     fails { std.sys.IoError } {
-    if !args.is_empty() && args[0u64] == "--machine-readable" {
-        fake_engine(args)?
-        return
-    }
-    check(
-        args.len() == 1u64 || (args.len() == 2u64 && args[1u64] == "--engine"),
-        "Usage: roundtrip PATH-TO-BLOOD-NX-BATCH [--engine]",
-    )?
+    check(args.len() == 1u64, "Usage: roundtrip PATH-TO-BLOOD-NX-BATCH")?
     let app = std.sys.Fs.resolve(args[0u64])?
     let tmp = std.r#test.TempDir.with_prefix("blood-nx-batch")?
     defer std.r#test.TempDir.close_quiet(move tmp)
@@ -366,8 +375,7 @@ fn suite(args: Vec<str>)
     collisions(app, root)?
     partial_inputs(app, root)?
     external_parts(app, root)?
-    invalid_output(app, root)?
-    if args.len() == 2u64 { engine(app, root)? }
+    native_archives(app, root)?
     let mains = Vec.new<str>()
     inspect(root, mut mains)?
     std.sys.Stdio.write_out("Round-trip checks passed.\n")?

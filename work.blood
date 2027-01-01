@@ -48,11 +48,11 @@ pub fn path_is_nested_in(target_raw: str, root_raw: str) -> bool {
 }
 
 pub fn execute(j: Job, bus: Bus) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Publisher }
+    needs { std.sys.Fs, std.sys.Clock, Publisher }
     fails { std.sys.IoError, Problem, Halt } {
     guard(bus, j.id)?
     if j.tool.op == .Check {
-        external(j, "", bus)?
+        op_verify_container(j, bus)?
         return bus.language().text("Verified  ${j.inputs[0u64]}", "校验通过  ${j.inputs[0u64]}")
     }
     let out = std.sys.Fs.resolve(output_dir(j))?
@@ -74,12 +74,23 @@ pub fn execute(j: Job, bus: Bus) -> str
     defer { std.sys.Fs.remove_tree(temp) ?? () }
 
     match j.tool.op {
+        .Compress => op_compress_container(j, temp, bus)?
+        .Restore => op_decompress_container(j, temp, bus)?
+        .Convert => op_convert_container(j, temp, bus)?
         .Split => split_file(j, temp, bus)?
         .Join => join_files(j, temp, bus)?
-        .Digest => digest(j, temp, bus)?
+        .Pack => op_pack_container(j, temp, bus)?
+        .Unpack => op_unpack_container(j, temp, bus)?
         .Firmware => firmware(j, temp, bus)?
+        .Digest => digest(j, temp, bus)?
         .Patch => patch_file(j, temp, bus)?
-        _ => external(j, temp, bus)?
+        .Nup => op_pack_nup(j, temp, bus)?
+        .Nx => op_pack_nx(j, temp, bus)?
+        .Expand => {
+            if j.tool.ext == "nx" { op_unpack_nx(j, temp, bus)? }
+            else { op_unpack_nup(j, temp, bus)? }
+        }
+        .Check => {}
     }
     guard(bus, j.id)?
     let entries = std.sys.Fs.list(temp)?
@@ -91,7 +102,7 @@ pub fn execute(j: Job, bus: Bus) -> str
             fail Problem { en: "The output does not match the requested format.", zh: "生成的文件与请求的格式不符" }
         }
         if std.sys.Fs.stat(join(temp, entries[0u64].name))?.len == 0u64 {
-            fail Problem { en: "The converter produced an empty file.", zh: "转换程序生成了空文件" }
+            fail Problem { en: "The operation produced an empty file.", zh: "处理生成了空文件" }
         }
     }
     for e in entries {
@@ -111,7 +122,7 @@ pub fn execute(j: Job, bus: Bus) -> str
 }
 
 pub fn process(j: Job, bus: Bus) -> Event
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Publisher } {
+    needs { std.sys.Fs, std.sys.Clock, Publisher } {
     let id = j.id
     try {
         let path = execute(j, bus)?

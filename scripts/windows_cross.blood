@@ -151,7 +151,7 @@ fn cross_build()
         let ll = shards[i].clone()
         let obj = "obj/$ll.o"
         let args: Vec<str> = [
-            "-O3",
+            "-Oz",
             "-Wno-override-module",
             "-ffp-contract=off",
             "-ffunction-sections",
@@ -189,7 +189,9 @@ fn cross_build()
         let obj = native_objs[i].clone()
         let args: Vec<str> = [
             "-std=c23",
-            "-O3",
+            "-Oz",
+            "-ffunction-sections",
+            "-fdata-sections",
             "-D_WIN32_WINNT=0x0A00",
             "-DWINVER=0x0A00",
             "-DNTDDI_VERSION=0x0A000006",
@@ -216,8 +218,8 @@ fn cross_build()
     // Link all compiled objects + blood0.res (which carries VERSIONINFO + Blood icon).
     let exe_out = std.path.join(build_dir, "blood-nx-batch.exe")
     let link_args: Vec<str> = [
-        "-O3",
-        "-Wl,--gc-sections,--stack,8388608",
+        "-Oz",
+        "-Wl,--gc-sections,--icf=safe,--stack,8388608",
         "-Wl,-s",
         "-o",
         exe_out.clone(),

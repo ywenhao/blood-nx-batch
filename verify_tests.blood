@@ -4,6 +4,37 @@ namespace blood_nx_batch
 // Property-based tests (`pkg/verify`)
 // ---------------------------------------------------------------------------
 
+test "property: AES-128 CTR and XTS round-trip arbitrary keys, offsets, and payloads" {
+    verify.property(verify.TrialOptions { seed: 7777u64, trials: 80u64, name: "aes-ctr-xts" }) { mut t =>
+        let k16: [u8; 16] = [0u8; 16]
+        let k32: [u8; 32] = [0u8; 32]
+        let ctr_hi: [u8; 8] = [0u8; 8]
+        for i in 0u64..16u64 { k16[i] = t.draw<u8>() }
+        for i in 0u64..32u64 { k32[i] = t.draw<u8>() }
+        for i in 0u64..8u64 { ctr_hi[i] = t.draw<u8>() }
+        let off = t.uint_span(0u64, 1000000u64)
+        let len = t.uint_span(1u64, 256u64)
+        let data = Vec.with_capacity<u8>(len)
+        for _i in 0u64..len { data.push(t.draw<u8>()) }
+        let orig = data.clone()
+        let aes = Aes128Key.new(k16)
+        aes128_ctr_xor(aes, ctr_hi, off, mut data[0u64..len])
+        aes128_ctr_xor(aes, ctr_hi, off, mut data[0u64..len])
+        if data != orig { return false }
+
+        let sec_count = t.uint_span(1u64, 4u64)
+        let sdata = Vec.with_capacity<u8>(sec_count * NCA_SECTOR_SIZE)
+        for i in 0u64..(sec_count * NCA_SECTOR_SIZE) {
+            sdata.push(((i * 17u64 + k32[0u64].to_u64()) & 255u64).to_u8())
+        }
+        let sorig = sdata.clone()
+        let start_sec = t.uint_span(0u64, 64u64)
+        test_xts_encrypt(k32, start_sec, NCA_SECTOR_SIZE, mut sdata[0u64..sdata.len()])
+        aes128_xts_decrypt(k32, start_sec, NCA_SECTOR_SIZE, mut sdata[0u64..sdata.len()])
+        sdata == sorig
+    }
+}
+
 test "property: split and join preserve arbitrary payloads byte-for-byte" {
     verify.property(verify.TrialOptions { seed: 20270101u64, trials: 80u64, name: "split-join-rt" }) { mut t =>
         let size = t.uint_span(1u64, 8192u64)
@@ -404,7 +435,7 @@ test "crash sweep: settings persistence survives power loss at every filesystem 
     }
 }
 
-priv layer NoOverwriteCrashTarget: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Process } {
+priv layer NoOverwriteCrashTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
     fn setup() fails { std.sys.IoError } {
         std.sys.Fs.make_dir_all("/in")?
         std.sys.Fs.make_dir_all("/out")?

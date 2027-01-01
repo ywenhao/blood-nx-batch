@@ -24,15 +24,12 @@ test "queue notices and progress use the selected language" {
         defer Bus.release(move bus)
         enqueue(mut s, [sample(0, "test.xci")], "")
         cancel(mut s, bus, 0)
-        let step = engine_step(lang, "Verifying")
         if lang == .English {
             assert s.notice == "Queue canceled."
             assert status(s.rows[0], lang) == "Canceled"
-            assert step == "Verifying"
         } else {
             assert s.notice == "已取消队列"
             assert status(s.rows[0], lang) == "已取消"
-            assert step == "校验中"
         }
     }
 }
@@ -141,19 +138,15 @@ test "file name mapping and compatible input filters" {
     assert join_name("archive.xci.00", "xci") == "archive.xci"
 }
 
-test "compression levels and thread caps are never forwarded for decompression" {
-    let j = sample(1, "A & B.xci")
-    j.threads = 6
-    let cmd = command(j, "output dir")
-    assert cmd.args.contains("-l") && cmd.args.contains("18")
-    assert cmd.args.contains("-t") && cmd.args.contains("6")
-    assert cmd.args.contains("A & B.xci")
-    assert !cmd.args.contains("--overwrite")
-    j.tool = catalog(.English)[1].clone()
-    let restore = command(j, "out")
-    assert restore.args.contains("-D")
-    assert !restore.args.contains("-l")
-    assert !restore.args.contains("-t")
+test "compression levels map monotonically to valid Zstd window logs" {
+    let prev = 0u64
+    for lvl in 1u64..=MAX_LEVEL {
+        let w = level_to_window_log(lvl)
+        assert w >= 10u64 && w <= 23u64
+        assert w >= prev
+        prev = w
+    }
+    assert level_to_window_log(3u64) < level_to_window_log(18u64)
 }
 
 test "closed request channel cancels pending work" {

@@ -119,11 +119,16 @@ test "UI controls update theme, accent, steppers, pagination, focus, and persist
             }
             let scene = ui.Scene.open<Msg>(256u64, 1030.0, 800.0)
 
-            // Toggle dark -> light -> dark and verify SetTheme + SetLanguage + SetAccent persistence.
+            // Toggle auto -> light -> dark and verify SetTheme + SetLanguage + SetAccent persistence.
+            let cmds0 = ui.dispatch_prepare(mut scene)
+            update(mut s, .SetTheme { pref: .Auto }, mut cmds0, bus)
+            assert s.prefs.theme_pref() == .Auto
+            assert load_prefs(s.config).theme_pref() == .Auto
+
             let cmds1 = ui.dispatch_prepare(mut scene)
-            update(mut s, .SetTheme { mode: .Light }, mut cmds1, bus)
-            assert s.prefs.theme_mode() == .Light
-            assert load_prefs(s.config).theme_mode() == .Light
+            update(mut s, .SetTheme { pref: .Light }, mut cmds1, bus)
+            assert s.prefs.theme_pref() == .Light && s.active_theme() == .Light
+            assert load_prefs(s.config).theme_pref() == .Light
 
             let cmds2 = ui.dispatch_prepare(mut scene)
             update(mut s, .SetAccent { accent: .Green }, mut cmds2, bus)
@@ -137,8 +142,8 @@ test "UI controls update theme, accent, steppers, pagination, focus, and persist
 
             let cmds4 = ui.dispatch_prepare(mut scene)
             update(mut s, .ToggleTheme, mut cmds4, bus)
-            assert s.prefs.theme_mode() == .Dark
-            assert load_prefs(s.config).theme_mode() == .Dark
+            assert s.prefs.theme_pref() == .Dark && s.active_theme() == .Dark
+            assert load_prefs(s.config).theme_pref() == .Dark
 
             let cmds5 = ui.dispatch_prepare(mut scene)
             update(mut s, .SetLanguage { pref: .Chinese }, mut cmds5, bus)
@@ -257,43 +262,56 @@ test "real pointer clicks open the gear popover, toggle theme/color/language, an
             let _ = scene.step_with(s, mut shell, text, draw)
             assert s.settings_open
 
-            // 2. Click Light chip inside popover (right half of appearance row: x ~= 925, y ~= 112).
-            scene.input_with(mut s, .Down { x: 925.0, y: 112.0 }, draw) { mut st, move msg, move cmds =>
+            // 2. Row 1 (Language): click 中文 chip (rightmost of 3 chips: x ~= 948, y ~= 112).
+            scene.input_with(mut s, .Down { x: 948.0, y: 112.0 }, draw) { mut st, move msg, move cmds =>
                 update(mut st, move msg, mut cmds, bus)
                 cmds
             }
-            scene.input_with(mut s, .Up { x: 925.0, y: 112.0 }, draw) { mut st, move msg, move cmds =>
-                update(mut st, move msg, mut cmds, bus)
-                cmds
-            }
-            let _ = scene.step_with(s, mut shell, text, draw)
-            assert s.prefs.theme_mode() == .Light
-            assert s.settings_open
-
-            // 3. Click Green chip inside popover (middle of 3 chips: x ~= 868, y ~= 175).
-            scene.input_with(mut s, .Down { x: 868.0, y: 175.0 }, draw) { mut st, move msg, move cmds =>
-                update(mut st, move msg, mut cmds, bus)
-                cmds
-            }
-            scene.input_with(mut s, .Up { x: 868.0, y: 175.0 }, draw) { mut st, move msg, move cmds =>
-                update(mut st, move msg, mut cmds, bus)
-                cmds
-            }
-            let _ = scene.step_with(s, mut shell, text, draw)
-            assert s.prefs.accent_color() == .Green
-            assert s.settings_open
-
-            // 4. Click 中文 chip inside popover (rightmost of 3 chips: x ~= 945, y ~= 236).
-            scene.input_with(mut s, .Down { x: 945.0, y: 236.0 }, draw) { mut st, move msg, move cmds =>
-                update(mut st, move msg, mut cmds, bus)
-                cmds
-            }
-            scene.input_with(mut s, .Up { x: 945.0, y: 236.0 }, draw) { mut st, move msg, move cmds =>
+            scene.input_with(mut s, .Up { x: 948.0, y: 112.0 }, draw) { mut st, move msg, move cmds =>
                 update(mut st, move msg, mut cmds, bus)
                 cmds
             }
             let _ = scene.step_with(s, mut shell, text, draw)
             assert s.lang == .Chinese
+            assert s.settings_open
+
+            // 3. Row 2 (Appearance): click Light chip (rightmost of 3 chips: x ~= 948, y ~= 175).
+            scene.input_with(mut s, .Down { x: 948.0, y: 175.0 }, draw) { mut st, move msg, move cmds =>
+                update(mut st, move msg, mut cmds, bus)
+                cmds
+            }
+            scene.input_with(mut s, .Up { x: 948.0, y: 175.0 }, draw) { mut st, move msg, move cmds =>
+                update(mut st, move msg, mut cmds, bus)
+                cmds
+            }
+            let _ = scene.step_with(s, mut shell, text, draw)
+            assert s.prefs.theme_pref() == .Light && s.active_theme() == .Light
+            assert s.settings_open
+
+            // 3b. Row 2 (Appearance): click Auto chip (leftmost of 3 chips: x ~= 788, y ~= 175).
+            scene.input_with(mut s, .Down { x: 788.0, y: 175.0 }, draw) { mut st, move msg, move cmds =>
+                update(mut st, move msg, mut cmds, bus)
+                cmds
+            }
+            scene.input_with(mut s, .Up { x: 788.0, y: 175.0 }, draw) { mut st, move msg, move cmds =>
+                update(mut st, move msg, mut cmds, bus)
+                cmds
+            }
+            let _ = scene.step_with(s, mut shell, text, draw)
+            assert s.prefs.theme_pref() == .Auto
+            assert s.settings_open
+
+            // 4. Row 3 (Theme color): click Green chip (middle of 3 chips: x ~= 868, y ~= 236).
+            scene.input_with(mut s, .Down { x: 868.0, y: 236.0 }, draw) { mut st, move msg, move cmds =>
+                update(mut st, move msg, mut cmds, bus)
+                cmds
+            }
+            scene.input_with(mut s, .Up { x: 868.0, y: 236.0 }, draw) { mut st, move msg, move cmds =>
+                update(mut st, move msg, mut cmds, bus)
+                cmds
+            }
+            let _ = scene.step_with(s, mut shell, text, draw)
+            assert s.prefs.accent_color() == .Green
             assert s.settings_open
 
             // 5. Click outside the popover on the backdrop -> popover closes cleanly.

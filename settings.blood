@@ -13,7 +13,7 @@ pub fn legacy_config_path() -> str needs { std.sys.Env } {
 pub fn normalize_prefs(move prefs: Prefs) -> Prefs {
     prefs.parallel = std.num.clamp(prefs.parallel, 1u64, MAX_JOBS)
     prefs.level = std.num.clamp(prefs.level, 1u64, MAX_LEVEL)
-    prefs.theme = ThemeMode.parse(prefs.theme).key()
+    prefs.theme = ThemePref.parse(prefs.theme).key()
     prefs.accent = Accent.parse(prefs.accent).key()
     prefs.lang = LangPref.parse(prefs.lang).key()
     prefs
@@ -91,14 +91,20 @@ pub fn engine_path() -> str needs { std.sys.Env, std.sys.Fs } {
     bin
 }
 
-pub fn initial(cpu: u64, system_lang: Language) -> State needs { std.sys.Env, std.sys.Fs } {
+pub fn initial(cpu: u64, system_lang: Language) -> State needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let path = config_path()
     let legacy = legacy_config_path()
     let prefs = load_prefs_with_fallback(path, legacy)
     let lang = prefs.lang_pref().resolve(system_lang)
+    let system_theme = if prefs.theme_pref() == .Auto {
+        detect_system_theme()
+    } else {
+        ThemeMode.Dark
+    }
     State {
         lang,
         system_lang,
+        system_theme,
         tools: catalog(lang),
         cpu,
         prefs: move prefs,

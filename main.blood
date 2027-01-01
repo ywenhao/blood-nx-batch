@@ -25,7 +25,8 @@ fn populate_demo(mut s: State) {
     s.running = true
 }
 
-fn run_screenshot(mut s: State, args: Vec<str>) -> u8 needs { ui.WindowHost } {
+fn run_screenshot(mut s: State, args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost } {
     if args.len() < 2u64 { return 2u8 }
     let path = args[1u64].clone()
     let w = 1030.0f32
@@ -41,7 +42,9 @@ fn run_screenshot(mut s: State, args: Vec<str>) -> u8 needs { ui.WindowHost } {
         } else if flag == "--settings-pop" {
             s.settings_open = true
         } else if flag == "--theme" && i < args.len() {
-            s.prefs.theme = ThemeMode.parse(args[i]).key()
+            let pref = ThemePref.parse(args[i])
+            s.prefs.theme = pref.key()
+            if pref == .Auto { s.system_theme = detect_system_theme() }
             i += 1u64
         } else if flag == "--accent" && i < args.len() {
             s.prefs.accent = Accent.parse(args[i]).key()

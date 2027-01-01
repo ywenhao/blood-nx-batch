@@ -5,7 +5,7 @@ pub fn screenshot_sized(s: State, path: str, w: f32, h: f32) -> u8 needs { ui.Wi
         w,
         h,
         APP_NAME,
-        if s.prefs.theme_mode() == .Light { .Light } else { .Dark },
+        if s.active_theme() == .Light { .Light } else { .Dark },
         .Headless { scale: .Scale1x },
     )
     defer sh.close()
@@ -40,8 +40,8 @@ fn fonts(mut sh: ui.Window) needs { ui.WindowHost } {
 }
 
 pub fn window(mut s: State, bus: Bus) -> u8
-    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, ui.desktop.Host, ui.WindowHost } {
-    let active_theme = s.prefs.theme_mode()
+    needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Fs, ui.desktop.Host, ui.WindowHost } {
+    let active_theme = s.active_theme()
     let sh = ui.Window.open(
         1030.0,
         800.0,
@@ -66,7 +66,7 @@ pub fn window(mut s: State, bus: Bus) -> u8
             .On { msg } => {
                 let cmds = ui.dispatch_prepare(mut scene)
                 update(mut s, move msg, mut cmds, bus)
-                let next_theme = s.prefs.theme_mode()
+                let next_theme = s.active_theme()
                 if next_theme != active_theme {
                     active_theme = next_theme
                     let _ = sh.set_theme(if active_theme == .Light { .Light } else { .Dark })

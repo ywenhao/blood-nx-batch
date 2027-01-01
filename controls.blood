@@ -5,7 +5,7 @@ pub enum Msg {
     Tick, Help, HideHelp, ToggleSettings, CloseSettings,
     Start, Pause, Clear, Browse, Directory, Output, DefaultOutput,
     ToggleTheme,
-    SetTheme { mode: ThemeMode }
+    SetTheme { pref: ThemePref }
     SetAccent { accent: Accent }
     SetLanguage { pref: LangPref }
     Select { index: u64 }
@@ -113,7 +113,7 @@ pub fn adjust(value: u64, up: bool, limit: u64) -> u64 {
 }
 
 fn action(mut s: State, move msg: Msg, bus: Bus)
-    needs { std.sys.Process, std.sys.Fs, ui.desktop.Host } fails { std.sys.IoError } {
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, ui.desktop.Host } fails { std.sys.IoError } {
     match move msg {
         .Start => {
             if s.scanning == 0u64 && count_phase(s, .Waiting) == 0u64 {
@@ -140,12 +140,15 @@ fn action(mut s: State, move msg: Msg, bus: Bus)
         }
         .CloseSettings => s.settings_open = false
         .ToggleTheme => {
-            s.prefs.theme = s.prefs.theme_mode().toggle().key()
+            s.prefs.theme = s.active_theme().toggle().key()
             save_prefs(s)?
         }
-        .SetTheme { mode } => {
-            if s.prefs.theme_mode() != mode {
-                s.prefs.theme = mode.key()
+        .SetTheme { pref } => {
+            if pref == .Auto {
+                s.system_theme = detect_system_theme()
+            }
+            if s.prefs.theme_pref() != pref {
+                s.prefs.theme = pref.key()
                 save_prefs(s)?
             }
         }
@@ -223,7 +226,7 @@ fn action(mut s: State, move msg: Msg, bus: Bus)
 }
 
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, bus: Bus)
-    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, ui.desktop.Host } {
+    needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Fs, ui.desktop.Host } {
     if msg is .Help { cmds.after(std.time.seconds(4), Msg.HideHelp) }
     else if !(msg is .Tick) { s.level_help = false }
     if !(msg is .Tick | .ToggleSettings | .CloseSettings | .ToggleTheme | .SetTheme { .. } | .SetAccent { .. } | .SetLanguage { .. }) {

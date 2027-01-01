@@ -4,7 +4,7 @@ test "default preferences use dark mode and Blood crimson red" {
     let p = Prefs {}
     assert p.theme == "dark"
     assert p.accent == "red"
-    assert p.theme_mode() == .Dark
+    assert p.theme_pref() == .Dark
     assert p.accent_color() == .Red
     assert p.parallel == 3u64
     assert p.level == DEFAULT_LEVEL
@@ -12,16 +12,40 @@ test "default preferences use dark mode and Blood crimson red" {
 }
 
 test "theme mode and accent parsing handle case, whitespace, and unknown values" {
-    assert ThemeMode.parse("dark") == .Dark
-    assert ThemeMode.parse("DARK") == .Dark
-    assert ThemeMode.parse("light") == .Light
-    assert ThemeMode.parse("  Light \n") == .Light
-    assert ThemeMode.parse("") == .Dark
-    assert ThemeMode.parse("midnight") == .Dark
     assert ThemeMode.Dark.toggle() == .Light
     assert ThemeMode.Light.toggle() == .Dark
     assert ThemeMode.Dark.key() == "dark"
     assert ThemeMode.Light.key() == "light"
+
+    assert ThemePref.parse("auto") == .Auto
+    assert ThemePref.parse("SYSTEM") == .Auto
+    assert ThemePref.parse("dark") == .Dark
+    assert ThemePref.parse("DARK") == .Dark
+    assert ThemePref.parse("light") == .Light
+    assert ThemePref.parse("  Light \n") == .Light
+    assert ThemePref.parse("") == .Dark
+    assert ThemePref.parse("midnight") == .Dark
+    assert ThemePref.Auto.key() == "auto"
+    assert ThemePref.Dark.key() == "dark"
+    assert ThemePref.Light.key() == "light"
+    assert ThemePref.Auto.resolve(.Light) == .Light
+    assert ThemePref.Auto.resolve(.Dark) == .Dark
+    assert ThemePref.Dark.resolve(.Light) == .Dark
+    assert ThemePref.Light.resolve(.Dark) == .Light
+
+    assert parse_kde_theme("[General]\nColorScheme=BreezeDark\n") == .Some(.Dark)
+    assert parse_kde_theme("[General]\nColorScheme=BreezeLight\n") == .Some(.Light)
+    assert parse_kde_theme("[KDE]\nLookAndFeelPackage=org.kde.breezedark.desktop\n") == .Some(.Dark)
+    assert parse_kde_theme("[Other]\nFoo=Bar\n") == .None
+
+    assert parse_gnome_scheme("'prefer-dark'\n") == .Some(.Dark)
+    assert parse_gnome_scheme("'prefer-light'\n") == .Some(.Light)
+    assert parse_gnome_scheme("'default'\n") == .Some(.Light)
+    assert parse_gnome_scheme("") == .None
+
+    assert parse_windows_light_reg("    AppsUseLightTheme    REG_DWORD    0x1\n") == .Some(.Light)
+    assert parse_windows_light_reg("    AppsUseLightTheme    REG_DWORD    0x0\n") == .Some(.Dark)
+    assert parse_windows_light_reg("unrelated\n") == .None
 
     assert Accent.parse("red") == .Red
     assert Accent.parse("RED") == .Red
@@ -88,13 +112,16 @@ test "settings decoding preserves legacy v0.1.x configs and defaults theme and a
     let parsed = decode_prefs(light_blue)
     assert parsed.parallel == 4u64
     assert parsed.level == 12u64
-    assert parsed.theme_mode() == .Light
+    assert parsed.theme_pref() == .Light
     assert parsed.accent_color() == .Blue
+
+    let auto_red = "{\"parallel\":3,\"level\":18,\"out\":\"\",\"theme\":\"auto\",\"accent\":\"red\"}"
+    assert decode_prefs(auto_red).theme_pref() == .Auto
 
     let broken = decode_prefs("{not valid json")
     assert broken.parallel == 3u64
     assert broken.level == DEFAULT_LEVEL
-    assert broken.theme_mode() == .Dark
+    assert broken.theme_pref() == .Dark
     assert broken.accent_color() == .Red
 }
 
@@ -112,7 +139,7 @@ test "settings loader falls back to legacy nx-batch path until new config is sav
         assert migrated.parallel == 6u64
         assert migrated.level == 9u64
         assert migrated.out == "/archive"
-        assert migrated.theme_mode() == .Dark
+        assert migrated.theme_pref() == .Dark
         assert migrated.accent_color() == .Red
 
         let s = State {
@@ -127,7 +154,7 @@ test "settings loader falls back to legacy nx-batch path until new config is sav
         assert current.parallel == 2u64
         assert current.level == 15u64
         assert current.out == "/new"
-        assert current.theme_mode() == .Light
+        assert current.theme_pref() == .Light
         assert current.accent_color() == .Green
     }
 }

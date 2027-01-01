@@ -360,7 +360,7 @@ fn selection(s: State, mut v: ui.View<Msg>, p: Palette) {
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
-    let p = palette(s.prefs.theme_mode(), s.prefs.accent_color())
+    let p = palette(s.active_theme(), s.prefs.accent_color())
     let bg = surface(mut v, p.bg, 0.0, p.bg)
     let compact = v.height() < 760.0
     let small = v.width() < 920.0
@@ -394,7 +394,7 @@ fn settings_popover(s: State, mut v: ui.View<Msg>, pad: f32, gap: f32, p: Palett
     let left = std.num.max(8.0f32, v.width() - pad - pop_w)
     let origin = ui.Insets { top: gap + 46.0, left, right: 0.0, bottom: 0.0 }
     let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: origin })
-    let mode = s.prefs.theme_mode()
+    let theme_pref = s.prefs.theme_pref()
     let active_accent = s.prefs.accent_color()
     let lang_pref = s.prefs.lang_pref()
     let group = surface(mut v, p.control, 8.0, p.line)
@@ -411,47 +411,6 @@ fn settings_popover(s: State, mut v: ui.View<Msg>, pad: f32, gap: f32, p: Palett
             blocks_input: true,
         })
         v.col("pop", ui.Box { w: fixed(pop_w), gap: 11.0, style: card }.with_pad_all(14.0)) { mut v =>
-            v.col("sec-theme", ui.Box { gap: 6.0 }) { mut v =>
-                label(mut v, "lbl", s.lang.text("Appearance", "外观模式"), 12.0, p.muted, true)
-                v.row("theme-group", ui.Box {
-                    h: fixed(34.0),
-                    gap: 4.0,
-                    style: group,
-                    align: .Center,
-                }.with_pad_xy(3.0, 0.0)) { mut v =>
-                    mode_chip(
-                        mut v,
-                        "dark",
-                        s.lang.text("Dark", "暗色"),
-                        .Moon,
-                        mode == .Dark,
-                        p,
-                        .SetTheme { mode: .Dark },
-                    )
-                    mode_chip(
-                        mut v,
-                        "light",
-                        s.lang.text("Light", "浅色"),
-                        .Sun,
-                        mode == .Light,
-                        p,
-                        .SetTheme { mode: .Light },
-                    )
-                }
-            }
-            v.col("sec-accent", ui.Box { gap: 6.0 }) { mut v =>
-                label(mut v, "lbl", s.lang.text("Theme color", "主题色"), 12.0, p.muted, true)
-                v.row("accent-group", ui.Box {
-                    h: fixed(34.0),
-                    gap: 4.0,
-                    style: group,
-                    align: .Center,
-                }.with_pad_xy(3.0, 0.0)) { mut v =>
-                    accent_chip(mut v, "red", s.lang.text("Red", "血红"), .Red, active_accent == .Red, p)
-                    accent_chip(mut v, "green", s.lang.text("Green", "绿色"), .Green, active_accent == .Green, p)
-                    accent_chip(mut v, "blue", s.lang.text("Blue", "蓝色"), .Blue, active_accent == .Blue, p)
-                }
-            }
             v.col("sec-lang", ui.Box { gap: 6.0 }) { mut v =>
                 label(mut v, "lbl", s.lang.text("Language", "界面语言"), 12.0, p.muted, true)
                 v.row("lang-group", ui.Box {
@@ -484,6 +443,55 @@ fn settings_popover(s: State, mut v: ui.View<Msg>, pad: f32, gap: f32, p: Palett
                         p,
                         .SetLanguage { pref: .Chinese },
                     )
+                }
+            }
+            v.col("sec-theme", ui.Box { gap: 6.0 }) { mut v =>
+                label(mut v, "lbl", s.lang.text("Appearance", "外观模式"), 12.0, p.muted, true)
+                v.row("theme-group", ui.Box {
+                    h: fixed(34.0),
+                    gap: 4.0,
+                    style: group,
+                    align: .Center,
+                }.with_pad_xy(3.0, 0.0)) { mut v =>
+                    lang_chip(
+                        mut v,
+                        "auto",
+                        s.lang.text("Auto", "系统"),
+                        theme_pref == .Auto,
+                        p,
+                        .SetTheme { pref: .Auto },
+                    )
+                    mode_chip(
+                        mut v,
+                        "dark",
+                        s.lang.text("Dark", "暗色"),
+                        .Moon,
+                        theme_pref == .Dark,
+                        p,
+                        .SetTheme { pref: .Dark },
+                    )
+                    mode_chip(
+                        mut v,
+                        "light",
+                        s.lang.text("Light", "浅色"),
+                        .Sun,
+                        theme_pref == .Light,
+                        p,
+                        .SetTheme { pref: .Light },
+                    )
+                }
+            }
+            v.col("sec-accent", ui.Box { gap: 6.0 }) { mut v =>
+                label(mut v, "lbl", s.lang.text("Theme color", "主题色"), 12.0, p.muted, true)
+                v.row("accent-group", ui.Box {
+                    h: fixed(34.0),
+                    gap: 4.0,
+                    style: group,
+                    align: .Center,
+                }.with_pad_xy(3.0, 0.0)) { mut v =>
+                    accent_chip(mut v, "red", s.lang.text("Red", "血红"), .Red, active_accent == .Red, p)
+                    accent_chip(mut v, "green", s.lang.text("Green", "绿色"), .Green, active_accent == .Green, p)
+                    accent_chip(mut v, "blue", s.lang.text("Blue", "蓝色"), .Blue, active_accent == .Blue, p)
                 }
             }
         }

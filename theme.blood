@@ -9,6 +9,9 @@ pub const SWATCH_BLUE: u32 = 0x2F7CF6
 pub enum ThemeMode { Dark, Light }
 
 @derive(Copy, Eq, Show)
+pub enum ThemePref { Auto, Dark, Light }
+
+@derive(Copy, Eq, Show)
 pub enum Accent { Red, Green, Blue }
 
 pub fn ThemeMode.key(mode: ThemeMode) -> str {
@@ -18,15 +21,115 @@ pub fn ThemeMode.key(mode: ThemeMode) -> str {
     }
 }
 
-pub fn ThemeMode.parse(raw: str) -> ThemeMode {
-    if std.text.ascii_lower_str(raw.trim()) == "light" { .Light } else { .Dark }
-}
-
 pub fn ThemeMode.toggle(mode: ThemeMode) -> ThemeMode {
     match mode {
         .Dark => .Light
         .Light => .Dark
     }
+}
+
+pub fn ThemePref.key(pref: ThemePref) -> str {
+    match pref {
+        .Auto => "auto"
+        .Dark => "dark"
+        .Light => "light"
+    }
+}
+
+pub fn ThemePref.parse(raw: str) -> ThemePref {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "auto" || lower == "system" { .Auto }
+    else if lower == "light" { .Light }
+    else { .Dark }
+}
+
+pub fn ThemePref.resolve(pref: ThemePref, system_theme: ThemeMode) -> ThemeMode {
+    match pref {
+        .Auto => system_theme
+        .Dark => .Dark
+        .Light => .Light
+    }
+}
+
+pub fn parse_kde_theme(contents: str) -> Option<ThemeMode> {
+    for line in contents.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("ColorScheme=") || trimmed.starts_with("LookAndFeelPackage=") {
+            let lower = std.text.ascii_lower_str(trimmed)
+            if lower.contains("dark") { return .Some(.Dark) }
+            if lower.contains("light") || lower.contains("breeze") { return .Some(.Light) }
+        }
+    }
+    .None
+}
+
+pub fn parse_gnome_scheme(output: str) -> Option<ThemeMode> {
+    let lower = std.text.ascii_lower_str(output)
+    if lower.contains("prefer-dark") { .Some(.Dark) }
+    else if lower.contains("prefer-light") || lower.contains("default") { .Some(.Light) }
+    else { .None }
+}
+
+pub fn parse_windows_light_reg(output: str) -> Option<ThemeMode> {
+    for line in output.lines() {
+        let lower = std.text.ascii_lower_str(line)
+        if !lower.contains("appsuselighttheme") { continue }
+        if lower.contains("0x1") { return .Some(.Light) }
+        if lower.contains("0x0") { return .Some(.Dark) }
+    }
+    .None
+}
+
+pub fn detect_system_theme() -> ThemeMode needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .MacOs {
+        let cmd = std.sys.command("defaults")
+        cmd.args = ["read", "-g", "AppleInterfaceStyle"]
+        cmd.timeout_ns = 500000000u64
+        if (try std.sys.Process.run_status(cmd)) is .Ok(res) {
+            if res.status is .Code { code: 0 } {
+                return if std.text.ascii_lower_str(res.stdout).contains("dark") { .Dark } else { .Light }
+            }
+            return .Light
+        }
+        return .Dark
+    }
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command("reg")
+        cmd.args = [
+            "query",
+            "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            "/v",
+            "AppsUseLightTheme",
+        ]
+        cmd.timeout_ns = 500000000u64
+        if (try std.sys.Process.run_status(cmd)) is .Ok(res) {
+            if res.status is .Code { code: 0 } {
+                if parse_windows_light_reg(res.stdout) is .Some(mode) { return mode }
+            }
+        }
+        return .Dark
+    }
+    if std.sys.Env.var_non_empty("GTK_THEME") is .Some(gtk) {
+        let lower = std.text.ascii_lower_str(gtk)
+        if lower.contains("dark") { return .Dark }
+        if lower.contains("light") { return .Light }
+    }
+    if std.sys.config_dir() is .Some(cfg) {
+        let kde = join(cfg, "kdeglobals")
+        let text_opt: Option<str> = try std.sys.Fs.read_text(kde)
+        if text_opt is .Some(text) {
+            if parse_kde_theme(text) is .Some(mode) { return mode }
+        }
+    }
+    let cmd = std.sys.command("gsettings")
+    cmd.args = ["get", "org.gnome.desktop.interface", "color-scheme"]
+    cmd.timeout_ns = 300000000u64
+    if (try std.sys.Process.run_status(cmd)) is .Ok(res) {
+        if res.status is .Code { code: 0 } {
+            if parse_gnome_scheme(res.stdout) is .Some(mode) { return mode }
+        }
+    }
+    .Dark
 }
 
 pub fn Accent.key(accent: Accent) -> str {

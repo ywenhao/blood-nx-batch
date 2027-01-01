@@ -11,7 +11,7 @@
 Blood NX Batch is a native desktop and command-line app written completely in [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) for converting, compressing, splitting, joining, patching, and verifying XCI and NSP files in batches. Queue multiple operations in one window while keeping every source file intact. It runs on Linux x64, macOS 15+ on Apple silicon, and Windows x64 (Blood's Windows support is experimental).
 
 - **100% Pure Blood repository:** The desktop UI, CLI, atomic file/directory publisher, native OS locale detection, icon generator, portable packager, Windows cross-builder, unit/property/model/crash tests, benchmarks, and end-to-end tests are all written in Blood with zero custom C, shell, or Python code.
-- **Appearance & themes:** Dark mode by default with instant Dark / Light switching (including native window chrome) and three selectable theme colors — **Blood Red** (default, `#DC1F3A`), **Green**, and **Blue** — all verified against WCAG AA contrast ratios.
+- **Appearance & themes:** Dark mode by default with instant **Auto / Dark / Light** switching (including native window chrome and system theme detection for Auto) and three selectable theme colors — **Blood Red** (default, `#DC1F3A`), **Green**, and **Blue** — all verified against WCAG AA contrast ratios.
 - **Automatic & live bilingual UI:** Follows the system display language by default — Simplified Chinese on Chinese locales (including Traditional Chinese) and English for all other or unknown locales — plus instant **Auto / English / 中文** switching inside the top-right gear popover. Tool IDs, command-line options, filenames, and saved settings stay consistent across languages.
 
 ![Blood NX Batch in default Blood Red dark mode](docs/window-en.png)
@@ -28,7 +28,7 @@ Download the portable package for your platform from [Releases](https://github.c
 | macOS 15+ on Apple silicon | `Blood NX Batch.app` | Ad hoc signed without Apple notarization |
 | Windows x64 | `blood-nx-batch.exe` | Keep the bundled converter next to the executable |
 
-1. Click the gear button next to **Parallel jobs** to switch **Dark / Light** mode, choose a theme color (**Red**, **Green**, or **Blue**), or pick **Auto / English / 中文** language.
+1. Click the gear button next to **Parallel jobs** to switch **Auto / Dark / Light** appearance (defaults to Dark), choose a theme color (**Red**, **Green**, or **Blue**), or pick **Auto / English / 中文** language.
 2. Select an operation under **XCI**, **NSP**, or **Tools**. Click **Add files** for multiple files or **Add folder** to scan recursively. You can switch tools and keep adding jobs — every queued job retains its original operation.
 3. Choose the **Output folder** and **Parallel jobs**, then click **Start batch**. By default, outputs go into a `Blood NX Batch` folder beside each source file. Jobs capture the output folder, compression level, and thread budget when they start.
 4. Click a filename or status to inspect details. Click **Show** to locate finished outputs. **Pause queue** lets active jobs finish while holding queued items. Cancel individual jobs or the whole queue, and retry failed or canceled items at any time.

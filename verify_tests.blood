@@ -113,7 +113,10 @@ test "property: threads_for, adjust, and normalize_prefs always uphold safety bo
         let adj = adjust(v, up, limit)
         if adj < 1u64 || adj > std.num.max(limit, v) { return false }
 
-        let raw_theme = if t.pick(3u64) == 0u64 { "light" } else if t.pick(2u64) == 0u64 { "dark" } else { "bogus" }
+        let raw_theme = if t.pick(4u64) == 0u64 { "auto" }
+            else if t.pick(3u64) == 0u64 { "light" }
+            else if t.pick(2u64) == 0u64 { "dark" }
+            else { "bogus" }
         let raw_accent = if t.pick(4u64) == 0u64 { "green" }
             else if t.pick(3u64) == 0u64 { "blue" }
             else if t.pick(2u64) == 0u64 { "red" }
@@ -127,7 +130,7 @@ test "property: threads_for, adjust, and normalize_prefs always uphold safety bo
         })
         p.parallel >= 1u64 && p.parallel <= MAX_JOBS
             && p.level >= 1u64 && p.level <= MAX_LEVEL
-            && (p.theme == "dark" || p.theme == "light")
+            && (p.theme == "auto" || p.theme == "dark" || p.theme == "light")
             && (p.accent == "red" || p.accent == "green" || p.accent == "blue")
     }
 }

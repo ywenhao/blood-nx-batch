@@ -82,3 +82,38 @@ pub fn bench_safe_entry_name(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+pub fn bench_stopped_fast_path(mut b: std.perf.Bencher) -> u64 {
+    let bus = Bus.open(.English)
+    let acc = 0u64
+    while b.step() {
+        for id in 1u64..=16u64 {
+            if stopped(bus, id) { acc = acc.wrapping_add(1u64) }
+        }
+    }
+    Bus.release(move bus)
+    acc
+}
+
+pub fn bench_validate_ips(mut b: std.perf.Bencher) -> u64 {
+    let p = std.bytes.Bytes.new()
+    p.push_str("PATCH")
+    for i in 0u64..16u64 {
+        p.push_u24_be((i * 64u64).to_u32())
+        p.push_u16_be(4u16)
+        p.push_str("ABCD")
+    }
+    p.push_str("EOF")
+    let raw = std.bytes.Bytes.into_vec(move p)
+    let acc = 0u64
+    while b.step() {
+        let ok = try {
+            validate_ips(raw.view_of())?
+            1u64
+        } catch {
+            Problem { .. } => 0u64
+        }
+        acc = acc.wrapping_add(ok)
+    }
+    acc
+}

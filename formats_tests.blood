@@ -170,12 +170,17 @@ test "IPS patching handles normal records, multi-chunk RLE > 4096 bytes, EOF tru
         std.sys.Fs.make_dir_all("/ips/out")?
         std.sys.Fs.write("/ips/base.bin", Vec.filled<u8>(10000u64, 65u8))?
 
-        // Patch: write "ZZ" at offset 2, RLE 5000 bytes of 'Q' at offset 100, truncate to 6000 bytes.
+        // Patch: write "ZZ" at offset 2, short RLE 16 bytes of 'W' at offset 20,
+        // long RLE 5000 bytes of 'Q' at offset 100, truncate to 6000 bytes.
         let p = std.bytes.Bytes.new()
         p.push_str("PATCH")
         p.push_u24_be(2u32)
         p.push_u16_be(2u16)
         p.push_str("ZZ")
+        p.push_u24_be(20u32)
+        p.push_u16_be(0u16)
+        p.push_u16_be(16u16)
+        p.push_byte(87u8)
         p.push_u24_be(100u32)
         p.push_u16_be(0u16)
         p.push_u16_be(5000u16)
@@ -189,11 +194,12 @@ test "IPS patching handles normal records, multi-chunk RLE > 4096 bytes, EOF tru
         let out = std.sys.Fs.read("/ips/out/patched-base.bin")?
         assert out.len() == 6000u64
         assert out[0u64] == 65u8 && out[2u64] == 90u8 && out[3u64] == 90u8 && out[4u64] == 65u8
+        assert out[19u64] == 65u8 && out[20u64] == 87u8 && out[35u64] == 87u8 && out[36u64] == 65u8
         assert out[99u64] == 65u8 && out[100u64] == 81u8 && out[5099u64] == 81u8 && out[5100u64] == 65u8
         // Original untouched.
         assert std.sys.Fs.read("/ips/base.bin")?.len() == 10000u64
 
-        // Invalid patches must all fail cleanly with Problem.
+        // Invalid patches must fail immediately before creating any output file.
         let bad_patches: Vec<Vec<u8>> = [
             std.bytes.of_str("NOTPATCH"),
             std.bytes.of_str("PATCH"),
@@ -216,12 +222,16 @@ test "IPS patching handles normal records, multi-chunk RLE > 4096 bytes, EOF tru
                 std.sys.IoError { .. } | Halt {} => false
             }
             assert failed
+            assert std.sys.Fs.list(odir)?.is_empty()
         }
     }
 }
 
-test "HFS0 firmware extraction validates structure, multi-file partitions, and entry name safety" {
+test "HFS0 firmware extraction validates structure, multi-file partitions, duplicates, and entry name safety" {
     assert safe_entry_name("0100000000000800.nca")
+    assert safe_entry_name("COM0.nca")
+    assert safe_entry_name("CON2.bin")
+    assert safe_entry_name("my.con")
     assert !safe_entry_name("")
     assert !safe_entry_name(".")
     assert !safe_entry_name("..")
@@ -231,6 +241,20 @@ test "HFS0 firmware extraction validates structure, multi-file partitions, and e
     assert !safe_entry_name("C:drive")
     assert !safe_entry_name("trailing.")
     assert !safe_entry_name("trailing ")
+    assert !safe_entry_name("bad*glob")
+    assert !safe_entry_name("bad?mark")
+    assert !safe_entry_name("bad\"quote")
+    assert !safe_entry_name("bad<angle>")
+    assert !safe_entry_name("bad|pipe")
+    assert !safe_entry_name("line\nbreak")
+    assert !safe_entry_name("CON")
+    assert !safe_entry_name("prn.txt")
+    assert !safe_entry_name("AUX")
+    assert !safe_entry_name("nul.nca")
+    assert !safe_entry_name("COM1")
+    assert !safe_entry_name("com9.dat")
+    assert !safe_entry_name("LPT1")
+    assert !safe_entry_name("lpt9.bin")
 
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let bus = Bus.open(.English)
@@ -271,12 +295,29 @@ test "HFS0 firmware extraction validates structure, multi-file partitions, and e
         std.sys.Fs.write("/fw/evil.xci", build_xci(bad_root.view_of()))?
         std.sys.Fs.make_dir_all("/fw/evil-out")?
         let evil_failed = try {
-            firmware(Job { id: 3u64, tool: fw_tool, inputs: ["/fw/evil.xci"] }, "/fw/evil-out", bus)?
+            firmware(Job { id: 3u64, tool: fw_tool.clone(), inputs: ["/fw/evil.xci"] }, "/fw/evil-out", bus)?
             false
         } catch {
             Problem { .. } => true
             std.sys.IoError { .. } | Halt {} => false
         }
         assert evil_failed
+
+        // Case-insensitive duplicate entry names inside update partition fail cleanly.
+        let dup_upd = build_hfs0([
+            ("Item.nca", std.bytes.of_str("one")),
+            ("item.nca", std.bytes.of_str("two")),
+        ])
+        let dup_root = build_hfs0([("update", std.bytes.Bytes.into_vec(move dup_upd))])
+        std.sys.Fs.write("/fw/dup.xci", build_xci(dup_root.view_of()))?
+        std.sys.Fs.make_dir_all("/fw/dup-out")?
+        let dup_failed = try {
+            firmware(Job { id: 4u64, tool: fw_tool, inputs: ["/fw/dup.xci"] }, "/fw/dup-out", bus)?
+            false
+        } catch {
+            Problem { .. } => true
+            std.sys.IoError { .. } | Halt {} => false
+        }
+        assert dup_failed
     }
 }

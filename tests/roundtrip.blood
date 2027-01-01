@@ -56,9 +56,9 @@ fn environment(move overrides: Vec<str>) -> Vec<str> needs { std.sys.Env } {
 
 fn version_and_help(app: str) needs { std.sys.Process } fails { std.sys.IoError } {
     let ver = execute(app, ["--version"], 0u8, .None)?
-    check(ver.contains("blood-nx-batch 0.2.0"), "Unexpected --version output: $ver")?
+    check(ver.contains("blood-nx-batch 0.2.1"), "Unexpected --version output: $ver")?
     let short_ver = execute(app, ["-V"], 0u8, .None)?
-    check(short_ver.contains("blood-nx-batch 0.2.0"), "Unexpected -V output: $short_ver")?
+    check(short_ver.contains("blood-nx-batch 0.2.1"), "Unexpected -V output: $short_ver")?
     let help = execute(app, ["--help"], 0u8, .None)?
     check(help.contains("blood-nx-batch --run"), "Unexpected --help output: $help")?
 }

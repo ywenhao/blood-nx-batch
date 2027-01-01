@@ -137,6 +137,95 @@ test "engine JSON line parser handles progress throttling, steps, completion, an
     }
 }
 
+test "engine line parser ignores Windows CRLF blanks, preserves structured errors, and fires first progress at t=0" {
+    provide { std.sys.Clock.Test } {
+        let bus = Bus.open(.English)
+        defer Bus.release(move bus)
+        let rep = Report {}
+
+        // First progress event at t=0 must NOT be dropped by the 100ms throttle.
+        read_line(mut rep, "{\"type\":\"progress\",\"step\":\"Compressing\",\"percent\":5.0,\"done\":512}\r", bus, 1u64)
+        assert bus.events.try_recv() is .Ok(.Progress { id: 1u64, percent: 5u64, bytes: 512u64, .. })
+
+        // Blank lines and CRLF-only lines must never poison report.error.
+        read_line(mut rep, "\r", bus, 1u64)
+        read_line(mut rep, "   \t\r", bus, 1u64)
+        // Unknown valid JSON info object without "type" must not set report.error.
+        read_line(mut rep, "{\"info\":\"ok\"}\r", bus, 1u64)
+        read_line(mut rep, "{\"type\":\"complete\",\"result\":\"ok\"}\r", bus, 1u64)
+        read_line(mut rep, "{\"type\":\"summary\",\"success\":true}\r", bus, 1u64)
+        assert rep.complete && rep.success && rep.error.is_empty()
+
+        // Structured error is not overwritten by trailing non-JSON lines.
+        let rep2 = Report {}
+        read_line(mut rep2, "{\"type\":\"error\",\"message\":\"real failure\"}", bus, 2u64)
+        read_line(mut rep2, "trailing chatter", bus, 2u64)
+        assert rep2.error == "real failure"
+    }
+}
+
+test "Windows wide path helper and Win32 error mapping handle long paths and exact error kinds" {
+    assert windows_wide_path("C:\\Games\\short.nsp") == "C:\\Games\\short.nsp"
+    assert windows_wide_path("\\\\?\\C:\\already\\prefixed.nsp") == "\\\\?\\C:\\already\\prefixed.nsp"
+
+    let long_tail = std.bytes.Bytes.new()
+    for _i in 0u64..260u64 { long_tail.push_byte(97u8) }
+    let tail = long_tail.to_str() ?? ""
+    let long_drive = "C:/Games/$tail.nsp"
+    let wide_drive = windows_wide_path(long_drive)
+    assert wide_drive.starts_with("\\\\?\\C:\\Games\\")
+    assert !wide_drive.contains("/")
+
+    let long_unc = "\\\\server\\share\\$tail.nsp"
+    let wide_unc = windows_wide_path(long_unc)
+    assert wide_unc.starts_with("\\\\?\\UNC\\server\\share\\")
+
+    assert map_win_error(2u32, "a").kind == .NotFound
+    assert map_win_error(3u32, "a").kind == .NotFound
+    assert map_win_error(5u32, "a").kind == .Denied
+    assert map_win_error(80u32, "a").kind == .Exists
+    assert map_win_error(183u32, "a").kind == .Exists
+    assert map_win_error(32u32, "a").kind == (.Other { code: 32i32 })
+}
+
+test "nested output directory check handles trailing slashes and sibling prefixes safely" {
+    assert path_is_nested_in("/tmp/proj", "/tmp/proj")
+    assert path_is_nested_in("/tmp/proj/out", "/tmp/proj")
+    assert path_is_nested_in("/tmp/proj/out", "/tmp/proj/")
+    assert path_is_nested_in("/tmp/proj/a/b", "/tmp/proj///")
+    assert !path_is_nested_in("/tmp/proj-out", "/tmp/proj")
+    assert !path_is_nested_in("/tmp/other", "/tmp/proj")
+}
+
+test "lock-free cancel_count fast path stays synchronized across single and batch cancellations" {
+    let bus = Bus.open(.English)
+    defer Bus.release(move bus)
+    let s = State { running: true }
+    let tool = catalog(.English)[0u64].clone()
+    enqueue(mut s, [
+        Job { id: 0u64, tool: tool.clone(), inputs: ["a.xci"] },
+        Job { id: 0u64, tool: tool.clone(), inputs: ["b.xci"] },
+        Job { id: 0u64, tool: move tool, inputs: ["c.xci"] },
+    ], "")
+    dispatch(mut s, bus, 10u64)
+    assert bus.cancel_count.load(.Acquire) == 0u64
+    assert !stopped(bus, 1u64) && !stopped(bus, 2u64) && !stopped(bus, 3u64)
+
+    cancel(mut s, bus, 2u64)
+    assert bus.cancel_count.load(.Acquire) == 1u64
+    assert !stopped(bus, 1u64) && stopped(bus, 2u64) && !stopped(bus, 3u64)
+
+    cancel(mut s, bus, 0u64)
+    assert bus.cancel_count.load(.Acquire) == 3u64
+    assert stopped(bus, 1u64) && stopped(bus, 2u64) && stopped(bus, 3u64)
+
+    for id in 1u64..=3u64 {
+        receive(mut s, bus, .Finished { id, phase: .Cancelled, detail: "" }, 20u64)
+    }
+    assert bus.cancel_count.load(.Acquire) == 0u64
+    assert !stopped(bus, 1u64) && !stopped(bus, 2u64) && !stopped(bus, 3u64)
+}
+
 test "import scan ignores output dirs, staging dirs, symlinks, and orders Pack base first" {
     provide { std.sys.MemFs } {
         let bus = Bus.open(.English)

@@ -3,6 +3,9 @@ namespace blood_nx_batch
 const LINUX_AT_FDCWD: i64 = -100i64
 const LINUX_RENAME_NOREPLACE: i64 = 1i64
 const DARWIN_RENAME_EXCL: u32 = 4u32
+const WIN_ERROR_FILE_NOT_FOUND: u32 = 2u32
+const WIN_ERROR_PATH_NOT_FOUND: u32 = 3u32
+const WIN_ERROR_ACCESS_DENIED: u32 = 5u32
 const WIN_ERROR_FILE_EXISTS: u32 = 80u32
 const WIN_ERROR_ALREADY_EXISTS: u32 = 183u32
 
@@ -33,24 +36,79 @@ pub shareable service Publisher {
     fn publish(from: str, to: str) fails { std.sys.IoError }
 }
 
+// Single-pass UTF-8 to NUL-terminated UTF-16LE encoder with a tight ASCII fast
+// path (no separate NUL scan, no per-character iterator overhead for ASCII paths).
 pub fn utf8_to_utf16_nul(text: str) -> Vec<u16> fails { std.Malformed } {
-    if text.contains("\0") {
-        let at = std.text.find_byte_in(text, 0u64, text.len(), 0u8)
-        fail std.Malformed { at }
-    }
-    let out = Vec.with_capacity<u16>(text.len() + 1u64)
-    for ch in text.chars() {
-        let cp: u32 = ch
-        if cp <= 0xFFFFu32 {
+    let bytes: [u8] = text
+    let n = bytes.len
+    let out = Vec.with_capacity<u16>(n + 1u64)
+    let i = 0u64
+    while i < n {
+        let b0 = bytes[i]
+        if b0 == 0u8 {
+            fail std.Malformed { at: i }
+        }
+        if b0 < 0x80u8 {
+            out.push(b0.to_u16())
+            i += 1u64
+            continue
+        }
+        if b0 < 0xE0u8 {
+            if i + 1u64 >= n { fail std.Malformed { at: i } }
+            let cp = ((b0 & 0x1Fu8).to_u32() << 6u32) | (bytes[i + 1u64] & 0x3Fu8).to_u32()
             out.push(cp.to_u16())
+            i += 2u64
+        } else if b0 < 0xF0u8 {
+            if i + 2u64 >= n { fail std.Malformed { at: i } }
+            let cp = ((b0 & 0x0Fu8).to_u32() << 12u32)
+                | ((bytes[i + 1u64] & 0x3Fu8).to_u32() << 6u32)
+                | (bytes[i + 2u64] & 0x3Fu8).to_u32()
+            out.push(cp.to_u16())
+            i += 3u64
         } else {
+            if i + 3u64 >= n { fail std.Malformed { at: i } }
+            let cp = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((bytes[i + 1u64] & 0x3Fu8).to_u32() << 12u32)
+                | ((bytes[i + 2u64] & 0x3Fu8).to_u32() << 6u32)
+                | (bytes[i + 3u64] & 0x3Fu8).to_u32()
             let v = cp - 0x10000u32
             out.push((0xD800u32 + (v >> 10u32)).to_u16())
             out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+            i += 4u64
         }
     }
     out.push(0u16)
     out
+}
+
+// Add Windows extended-length path prefix (`\\?\` or `\\?\UNC\`) when an
+// absolute path approaches the 260-code-unit Win32 MAX_PATH limit.
+pub fn windows_wide_path(path: str) -> str {
+    if path.len() < 248u64 || path.starts_with("\\\\?\\") || path.starts_with("\\\\.\\") {
+        return path.clone()
+    }
+    let normalized = path.replace("/", "\\")
+    if normalized.starts_with("\\\\") {
+        let rest: view str = normalized[2u64..normalized.len()]
+        return "\\\\?\\UNC\\$rest"
+    }
+    let bytes: [u8] = normalized
+    if bytes.len >= 3u64 && bytes[1u64] == 58u8 && bytes[2u64] == 92u8 {
+        return "\\\\?\\$normalized"
+    }
+    normalized
+}
+
+pub fn map_win_error(err: u32, target: str) -> std.sys.IoError {
+    if err == WIN_ERROR_ALREADY_EXISTS || err == WIN_ERROR_FILE_EXISTS {
+        std.sys.io(.Exists, target)
+    } else if err == WIN_ERROR_FILE_NOT_FOUND || err == WIN_ERROR_PATH_NOT_FOUND {
+        std.sys.io(.NotFound, target)
+    } else if err == WIN_ERROR_ACCESS_DENIED {
+        std.sys.io(.Denied, target)
+    } else {
+        std.sys.io(.Other { code: err.to_i32() }, target)
+    }
 }
 
 priv fn c_string_bytes(text: str) -> std.bytes.Bytes fails { std.sys.IoError } {
@@ -126,20 +184,18 @@ pub fn publish_native(from: str, to: str)
             }
         }
     } else if std.os.target() is .Windows {
-        let src = utf8_to_utf16_nul(from) catch {
+        let wide_from = windows_wide_path(from)
+        let wide_to = windows_wide_path(to)
+        let src = utf8_to_utf16_nul(wide_from) catch {
             std.Malformed { .. } => fail std.sys.io(.Invalid, from)
         }
-        let dst = utf8_to_utf16_nul(to) catch {
+        let dst = utf8_to_utf16_nul(wide_to) catch {
             std.Malformed { .. } => fail std.sys.io(.Invalid, to)
         }
         if WinPublishSys.move_file_w(src.view_of(), dst.view_of()) != 0i32 {
             return
         }
-        let err = WinPublishSys.get_last_error()
-        if err == WIN_ERROR_ALREADY_EXISTS || err == WIN_ERROR_FILE_EXISTS {
-            fail std.sys.io(.Exists, to)
-        }
-        fail std.sys.io(.Denied, to)
+        fail map_win_error(WinPublishSys.get_last_error(), to)
     } else {
         fail std.sys.io(.Other { code: std.os.ENOSYS }, to)
     }

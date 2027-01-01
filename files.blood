@@ -15,6 +15,7 @@ pub struct Meter {
     total: u64
     done: u64 = 0
     last: u64 = 0
+    has_last: bool = false
 }
 
 pub fn guard(bus: Bus, id: u64) fails { Halt } {
@@ -26,8 +27,9 @@ pub fn advance(mut m: Meter, bus: Bus, n: u64, label: str)
     guard(bus, m.id)?
     m.done += n
     let now = std.sys.Clock.now()
-    if m.done < m.total && now >= m.last && now - m.last < 100000000u64 { return }
+    if m.done < m.total && m.has_last && now >= m.last && now - m.last < 100000000u64 { return }
     m.last = now
+    m.has_last = true
     let percent = if m.total == 0u64 { 0u64 } else {
         (m.done.to_f64() * 100.0 / m.total.to_f64()).to_u64()
     }
@@ -40,11 +42,20 @@ pub fn io_detail(e: std.sys.IoError, lang: Language) -> str {
         .Exists => lang.text("Destination already exists. Nothing was overwritten.", "目标已存在，未覆盖")
         .Denied | .NotPermitted => lang.text("Permission denied", "没有读写权限")
         .NotDir | .IsDir => lang.text("File or folder type mismatch", "文件或目录类型不匹配")
+        .NotEmpty => lang.text("Destination folder is not empty", "目标目录非空")
+        .Invalid => lang.text("Invalid path or argument", "路径或参数无效")
+        .TimedOut => lang.text("Operation timed out", "操作超时")
+        .BrokenPipe => lang.text("Converter exited unexpectedly", "转换程序意外中断")
         .UnexpectedEof => lang.text("Incomplete file", "文件不完整")
         .Other { code } => lang.text("System error $code", "系统错误 $code")
         _ => lang.text("Could not read or write the file", "读写失败")
     }
     "$message  ${e.path}"
+}
+
+pub fn io_buf_cap(expected: u64) -> u64 {
+    if expected == 0u64 { return 4096u64 }
+    std.num.min(expected, IO_BUF_SIZE)
 }
 
 // The read buffer is reused for every block. Short reads and truncated sources
@@ -103,7 +114,7 @@ pub fn split_file(j: Job, dir: str, bus: Bus)
     let folder = join(dir, "${base(input)}.parts")
     std.sys.Fs.create_dir_mode(folder, 493u32)?
     let m = Meter { id: j.id, total: size }
-    let buf = std.bytes.Bytes.with_capacity(IO_BUF_SIZE)
+    let buf = std.bytes.Bytes.with_capacity(io_buf_cap(std.num.min(size, j.part_size)))
     let count = (size - 1u64) / j.part_size + 1u64
     let stage = bus.language().text("Splitting", "拆分中")
     for i in 0u64..count {
@@ -147,8 +158,9 @@ fn numbered(name: str, prefix: str) -> Option<u64> {
 fn volumes(first: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let dir = parent(first)
     let file = base(first)
-    let prefix_len = file.len()
-    while prefix_len > 0u64 && std.text.is_ascii_digit(file.byte(prefix_len - 1u64)) {
+    let file_bytes: [u8] = file
+    let prefix_len = file_bytes.len
+    while prefix_len > 0u64 && std.text.is_ascii_digit(file_bytes[prefix_len - 1u64]) {
         prefix_len -= 1u64
     }
     // Keep the title case-sensitive. Only the format suffix may vary between
@@ -156,6 +168,9 @@ fn volumes(first: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError,
     let title = if prefix_len == 0u64 { "" }
         else if suffix(file) == "xc0" || suffix(file) == "ns0" { stem(file) }
         else { stem(stem(file)) }
+    if title.len() > prefix_len {
+        fail Problem { en: "Select the first part.", zh: "请选择第一卷" }
+    }
     let prefix = std.text.ascii_lower_str(file[title.len()..prefix_len].clone())
     let width = file.len() - prefix_len
     let offset = if suffix(file) == "001" { 1u64 } else { 0u64 }
@@ -179,7 +194,7 @@ fn volumes(first: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError,
         }
         paths.push(move path)
     }
-    if paths.is_empty() || paths[0u64] != first {
+    if paths.is_empty() || base(paths[0u64]) != file {
         fail Problem { en: "Select the first part.", zh: "请选择第一卷" }
     }
     paths
@@ -230,7 +245,7 @@ pub fn join_files(j: Job, dir: str, bus: Bus)
     let dst = std.sys.Fs.open(join(dir, join_name(first, j.tool.dest)), .CreateNew)?
     defer std.sys.Fs.close_quiet(move dst)
     let m = Meter { id: j.id, total }
-    let buf = std.bytes.Bytes.with_capacity(IO_BUF_SIZE)
+    let buf = std.bytes.Bytes.with_capacity(io_buf_cap(lengths[0u64]))
     let stage = bus.language().text("Joining", "合并中")
     for i in 0u64..files.len() {
         let src = std.sys.Fs.open(files[i], .Read)?
@@ -248,8 +263,9 @@ pub fn digest(j: Job, dir: str, bus: Bus)
     let source = j.inputs[0u64]
     let src = std.sys.Fs.open(source, .Read)?
     defer std.sys.Fs.close_quiet(move src)
-    let m = Meter { id: j.id, total: std.sys.Fs.stat_fd(src)?.len }
-    let buf = std.bytes.Bytes.with_capacity(IO_BUF_SIZE)
+    let total = std.sys.Fs.stat_fd(src)?.len
+    let m = Meter { id: j.id, total }
+    let buf = std.bytes.Bytes.with_capacity(io_buf_cap(total))
     let h = std.crypto.Sha256.new()
     let stage = bus.language().text("Hashing", "校验中")
     loop {

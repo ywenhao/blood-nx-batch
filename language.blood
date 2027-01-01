@@ -48,12 +48,13 @@ pub fn detect_posix_language() -> Language needs { std.sys.Env } {
         return .English
     }
     if std.sys.Env.var("LANGUAGE") is .Some(languages) {
+        let bytes: [u8] = languages
         let start = 0u64
-        while start < languages.len() && languages.byte(start) == 58u8 {
+        while start < bytes.len && bytes[start] == 58u8 {
             start += 1u64
         }
-        if start < languages.len() {
-            let tail: view str = languages[start..languages.len()]
+        if start < bytes.len {
+            let tail: view str = languages[start..bytes.len]
             return if is_chinese_tag(tail) { .Chinese } else { .English }
         }
     }

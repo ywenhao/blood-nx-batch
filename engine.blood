@@ -43,6 +43,7 @@ pub struct Report {
     success: bool = false
     error: str = ""
     last: u64 = 0
+    has_last: bool = false
 }
 
 pub fn engine_step(lang: Language, move step: str) -> str {
@@ -61,14 +62,46 @@ pub fn engine_step(lang: Language, move step: str) -> str {
     }
 }
 
+priv fn trim_ascii_slice(data: [u8]) -> (u64, u64) {
+    let lo = 0u64
+    let hi = data.len
+    while lo < hi {
+        let b = data[lo]
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            lo += 1u64
+        } else {
+            break
+        }
+    }
+    while hi > lo {
+        let b = data[hi - 1u64]
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            hi -= 1u64
+        } else {
+            break
+        }
+    }
+    (lo, hi)
+}
+
 pub fn read_line(mut report: Report, line: [u8], bus: Bus, id: u64) needs { std.sys.Clock } {
-    if line.len == 0u64 { return }
-    let json = std.json.Cursor.new(line)
+    let (lo, hi) = trim_ascii_slice(line)
+    if lo >= hi { return }
+    let trimmed = line[lo..hi]
+    if trimmed[0u64] != 123u8 {
+        if report.error.is_empty() {
+            let cap = std.num.min(trimmed.len, 512u64)
+            report.error = std.text.from_utf8_lossy(trimmed[0u64..cap])
+        }
+        return
+    }
+    let json = std.json.Cursor.new(trimmed)
     let kind = (json.field("type") ?? json).as_str() ?? ""
     if kind == "progress" {
         let now = std.sys.Clock.now()
-        if now >= report.last && now - report.last < 100000000u64 { return }
+        if report.has_last && now >= report.last && now - report.last < 100000000u64 { return }
         report.last = now
+        report.has_last = true
         let step = (json.field("step") ?? json).as_str() ?? ""
         let pct = (json.field("percent") ?? json).as_f64() ?? 0.0
         let done = (json.field("done") ?? json).as_u64() ?? 0u64
@@ -82,7 +115,7 @@ pub fn read_line(mut report: Report, line: [u8], bus: Bus, id: u64) needs { std.
         let result = (json.field("result") ?? json).as_str() ?? ""
         if result == "ok" {
             report.complete = true
-        } else {
+        } else if report.error.is_empty() {
             report.error = (json.field("note") ?? json).as_str() ??
                 bus.language().text("The converter skipped this file.", "处理工具跳过了该文件")
         }
@@ -91,8 +124,6 @@ pub fn read_line(mut report: Report, line: [u8], bus: Bus, id: u64) needs { std.
     } else if kind == "error" {
         report.error = (json.field("message") ?? json).as_str() ??
             bus.language().text("The converter reported an error.", "处理工具报告错误")
-    } else if kind.is_empty() {
-        report.error = std.text.from_utf8_lossy(line)
     }
 }
 
@@ -100,6 +131,7 @@ fn drain(mut child: std.sys.IoChild, mut report: Report, bus: Bus, id: u64)
     needs { std.sys.Clock } fails { std.sys.IoError, Halt } {
     let buf = std.bytes.Bytes.with_capacity(65536u64)
     let line = std.bytes.Bytes.new()
+    let overflowed = false
     loop {
         guard(bus, id)?
         buf.clear()
@@ -111,17 +143,27 @@ fn drain(mut child: std.sys.IoChild, mut report: Report, bus: Bus, id: u64)
         let pos = 0u64
         while pos < n {
             let end = std.bytes.find_byte(buf.view_of(), pos, n, 10u8)
-            if line.len() + end - pos <= 1048576u64 {
-                line.push_bytes(buf.view_range(pos, end))
+            let chunk_len = end - pos
+            if !overflowed {
+                if line.len() + chunk_len <= 1048576u64 {
+                    line.push_bytes(buf.view_range(pos, end))
+                } else {
+                    overflowed = true
+                }
             }
             if end < n {
-                read_line(mut report, line.view_of(), bus, id)
+                if !overflowed {
+                    read_line(mut report, line.view_of(), bus, id)
+                }
                 line.clear()
+                overflowed = false
             }
             pos = end + 1u64
         }
     }
-    read_line(mut report, line.view_of(), bus, id)
+    if !overflowed {
+        read_line(mut report, line.view_of(), bus, id)
+    }
     while child.wait_within(100000000u64)?.is_none() { guard(bus, id)? }
 }
 

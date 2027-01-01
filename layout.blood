@@ -100,18 +100,28 @@ pub fn button(
 }
 
 pub fn shorten(mut v: ui.View<Msg>, text: str, size: f32, width: f32) -> str {
-    if width <= size { return "…" }
+    if text.is_empty() { return "" }
+    let limit = width - size - 4.0
+    if width <= size || limit <= 0.0 { return "…" }
     let f = font(size, false)
     let n = text.len()
     if n < 512u64 && v.measure_text(text, f) <= width { return text.clone() }
     let hi = std.num.min(n, 512u64)
     let lo = 0u64
-    let limit = width - size - 4.0
+    let last_end = std.u64.MAX
+    let last_fit = false
     while lo + 1u64 < hi {
         let mid = lo + (hi - lo) / 2u64
         let end = text.floor_char_boundary(mid)
-        let slice: view str = text[0u64..end]
-        if v.measure_text(slice, f) <= limit { lo = mid } else { hi = mid }
+        let fits = if end == last_end {
+            last_fit
+        } else {
+            let slice: view str = text[0u64..end]
+            last_end = end
+            last_fit = v.measure_text(slice, f) <= limit
+            last_fit
+        }
+        if fits { lo = mid } else { hi = mid }
     }
     let prefix: view str = text[0u64..text.floor_char_boundary(lo)]
     "$prefix…"

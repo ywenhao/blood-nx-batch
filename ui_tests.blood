@@ -229,8 +229,24 @@ test "UI controls update theme, accent, steppers, pagination, focus, and persist
             let c_unshow = ui.dispatch_prepare(mut scene)
             update(mut s, .Show { id: 3u64 }, mut c_unshow, bus)
             assert s.focus == 0u64
+
+            // clear_finished is a no-op when no finished rows exist and preserves page/focus.
+            s.page = 1u64
+            s.focus = 3u64
+            clear_finished(mut s)
+            assert s.page == 1u64 && s.focus == 3u64
         }
     }
+}
+
+test "rate formats KiB/s, fractional MiB/s, integer MiB/s, and stage fallback cleanly" {
+    let tool = catalog(.English)[0u64].clone()
+    let base_job = Job { id: 1u64, tool, inputs: ["a.xci"] }
+    assert rate(Row { job: base_job.clone(), stage: "Working", bytes: 0u64, elapsed: 2000000000u64 }) == "Working"
+    assert rate(Row { job: base_job.clone(), stage: "Working", bytes: 524288u64, elapsed: 500000u64 }) == "Working"
+    assert rate(Row { job: base_job.clone(), bytes: 524288u64, elapsed: 1000000000u64 }) == "512 KiB/s"
+    assert rate(Row { job: base_job.clone(), bytes: 4404019u64, elapsed: 1000000000u64 }) == "4.2 MiB/s"
+    assert rate(Row { job: base_job, bytes: 157286400u64, elapsed: 1000000000u64 }) == "150 MiB/s"
 }
 
 test "real pointer clicks open the gear popover, toggle theme/color/language, and dismiss on backdrop" {

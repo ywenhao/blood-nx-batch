@@ -21,6 +21,32 @@ pub fn expected_name(j: Job) -> str {
     }
 }
 
+priv fn trim_trailing_sep(path: str, sep_byte: u8) -> str {
+    let bytes: [u8] = path
+    let end = bytes.len
+    while end > 1u64 && bytes[end - 1u64] == sep_byte {
+        if std.os.target() is .Windows && end == 3u64 && bytes[1u64] == 58u8 {
+            break
+        }
+        end -= 1u64
+    }
+    if end == bytes.len { path.clone() } else { path[0u64..end].clone() }
+}
+
+pub fn path_is_nested_in(target_raw: str, root_raw: str) -> bool {
+    let win = std.os.target() is .Windows
+    let case_insensitive = win || (std.os.target() is .MacOs)
+    let sep = if win { "\\" } else { "/" }
+    let sep_byte = if win { 92u8 } else { 47u8 }
+    let t0 = trim_trailing_sep(target_raw, sep_byte)
+    let r0 = trim_trailing_sep(root_raw, sep_byte)
+    let target = if case_insensitive { std.text.lower(t0) } else { move t0 }
+    let root = if case_insensitive { std.text.lower(r0) } else { move r0 }
+    if target == root { return true }
+    if root == sep { return target.starts_with(sep) }
+    target.starts_with("$root$sep")
+}
+
 pub fn execute(j: Job, bus: Bus) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Publisher }
     fails { std.sys.IoError, Problem, Halt } {
@@ -31,11 +57,8 @@ pub fn execute(j: Job, bus: Bus) -> str
     }
     let out = std.sys.Fs.resolve(output_dir(j))?
     if accepts_dir(j.tool.op) {
-        let source = j.inputs[0u64]
-        let sep = if std.os.target() is .Windows { "\\" } else { "/" }
-        let target = if std.os.target() is .Windows { std.text.lower(out) } else { out.clone() }
-        let root = if std.os.target() is .Windows { std.text.lower(source) } else { source.clone() }
-        if target == root || target.starts_with("$root$sep") {
+        let source = std.sys.Fs.resolve(j.inputs[0u64]) ?? j.inputs[0u64].clone()
+        if path_is_nested_in(out, source) {
             fail Problem { en: "Choose an output folder outside the source folder.", zh: "归档的输出目录必须在源文件夹之外" }
         }
     }

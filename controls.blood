@@ -67,7 +67,7 @@ priv fn pick(folder: bool, many: bool, title: str, lang: Language) -> Vec<str>
 }
 
 fn browse(mut s: State, bus: Bus, folder: bool)
-    needs { std.sys.Process, ui.desktop.Host } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Process, ui.desktop.Host } fails { std.sys.IoError } {
     let t = s.tools[s.selected]
     let patch = ""
     if t.op == .Patch {
@@ -77,7 +77,7 @@ fn browse(mut s: State, bus: Bus, folder: bool)
             s.notice = s.lang.text("Select an .ips patch file first.", "请先选择 .ips 补丁文件")
             return
         }
-        patch = files[0u64].clone()
+        patch = std.sys.Fs.resolve(files[0u64]) ?? files[0u64].clone()
     }
     let paths = pick(folder || accepts_dir(t.op), true, t.title, s.lang)?
     if paths.is_empty() { return }
@@ -96,7 +96,21 @@ fn reveal(path: str) needs { ui.desktop.Host, std.sys.Process } fails { std.sys.
     if std.os.target() is .Linux {
         let cmd = std.sys.command("xdg-open")
         std.sys.arg(mut cmd, parent(path))
-        let _ = std.sys.Process.run_status(cmd)?
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: true,
+        })?
+        match std.sys.IoChild.detach(move child) {
+            .Ok { .. } => {}
+            .Err { error: std.sys.IoDetachError { child, error } } => {
+                std.sys.IoChild.abort(move child)
+                fail error
+            }
+        }
     } else {
         ui.desktop.reveal_file(path) ?? fail std.sys.io(.NotFound, path)
     }

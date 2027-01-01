@@ -26,8 +26,8 @@ pub fn decode_prefs(text: str) -> Prefs {
     if (try std.json.decode<Prefs>(text)) is .Ok(prefs) {
         return normalize_prefs(move prefs)
     }
-    let bytes = std.bytes.of_str(text)
-    let json = std.json.Cursor.new(bytes.view_of())
+    let bytes: [u8] = text
+    let json = std.json.Cursor.new(bytes)
     let has_parallel: Option<std.json.Cursor> = try json.field("parallel")
     let has_level: Option<std.json.Cursor> = try json.field("level")
     let has_out: Option<std.json.Cursor> = try json.field("out")
@@ -91,7 +91,18 @@ pub fn engine_path() -> str needs { std.sys.Env, std.sys.Fs } {
     bin
 }
 
-pub fn initial(cpu: u64, system_lang: Language) -> State needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn initial(cpu: u64, system_lang: Language, headless: bool) -> State
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if headless {
+        return State {
+            lang: system_lang,
+            system_lang,
+            system_theme: ThemeMode.Dark,
+            tools: catalog(system_lang),
+            cpu,
+            engine: engine_path(),
+        }
+    }
     let path = config_path()
     let legacy = legacy_config_path()
     let prefs = load_prefs_with_fallback(path, legacy)

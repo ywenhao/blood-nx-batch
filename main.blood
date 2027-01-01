@@ -70,6 +70,25 @@ fn run_screenshot(mut s: State, args: Vec<str>) -> u8
     screenshot_sized(s, path, w, h)
 }
 
+priv fn cli_worker_count(args: Vec<str>) -> u64 {
+    if args.is_empty() { return MAX_JOBS }
+    if args[0u64] != "--run" || args.len() < 3u64 { return 0u64 }
+    let jobs = 3u64
+    let i = 2u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1u64
+        if arg == "--" { break }
+        if arg == "--jobs" && i < args.len() {
+            jobs = std.num.parse_u64(args[i]) ?? 3u64
+            i += 1u64
+        } else if (arg == "--out" || arg == "--level" || arg == "--ips" || arg == "--part-size") && i < args.len() {
+            i += 1u64
+        }
+    }
+    std.num.clamp(jobs, 1u64, MAX_JOBS)
+}
+
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
@@ -89,24 +108,37 @@ pub fn main() -> u8 {
             return 0u8
         }
         let system_lang = detect_system_language()
-        let state = initial(std.tasks.Tasks.width(), system_lang)
-        if !args.is_empty() && args[0u64] == "--screenshot" {
+        let is_cli = !args.is_empty()
+        let state = initial(std.tasks.Tasks.width(), system_lang, is_cli)
+        if is_cli && args[0u64] == "--screenshot" {
             return run_screenshot(mut state, args)
-        }
-        // CLI always follows the system locale; GUI uses the resolved preference (defaulting to system).
-        if !args.is_empty() {
-            state.lang = system_lang
-            state.tools = catalog(system_lang)
         }
         let bus = Bus.open(state.lang)
         defer Bus.release(move bus)
+        if is_cli {
+            let workers = cli_worker_count(args)
+            if workers == 0u64 {
+                return cli(mut state, bus, args)
+            }
+            return scope {
+                let pool = fork {
+                    let _ = std.tasks.for_n_bounded(workers, workers) { _i =>
+                        worker(bus)
+                    }
+                }
+                let status = cli(mut state, bus, args)
+                bus.requests.close()
+                std.tasks.Task.join_ok(move pool)
+                status
+            }
+        }
         scope {
             let pool = fork {
                 let _ = std.tasks.for_n_bounded(MAX_JOBS, MAX_JOBS) { _i =>
                     worker(bus)
                 }
             }
-            let status = if args.is_empty() { window(mut state, bus) } else { cli(mut state, bus, args) }
+            let status = window(mut state, bus)
             bus.requests.close()
             std.tasks.Task.join_ok(move pool)
             status

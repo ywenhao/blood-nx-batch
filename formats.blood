@@ -4,6 +4,16 @@ fn invalid() -> Problem {
     Problem { en: "Invalid file structure or incomplete data.", zh: "文件结构无效或数据不完整" }
 }
 
+fn read_exact_into(fd: std.os.Fd, at: u64, n: u64, mut into: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let done = 0u64
+    while done < n {
+        let got = std.sys.Fs.read_at(fd, at + done, n - done, mut into)?
+        if got == 0u64 { fail invalid() }
+        done += got
+    }
+}
+
 fn write_at(fd: std.os.Fd, offset: u64, data: [u8])
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let n = 0u64
@@ -12,6 +22,34 @@ fn write_at(fd: std.os.Fd, offset: u64, data: [u8])
         if written == 0u64 { fail invalid() }
         n += written
     }
+}
+
+// Validate the IPS stream structure before copying multi-gigabyte source files
+// so broken or truncated patches fail immediately with zero wasted disk I/O.
+pub fn validate_ips(data: [u8]) fails { Problem } {
+    if !std.bytes.starts_with(data, "PATCH") { fail invalid() }
+    let at = 5u64
+    while data.len - at >= 3u64 {
+        let offset = std.bytes.load_u24_be(data, at).to_u64()
+        at += 3u64
+        if offset == 0x454f46u64 {
+            if at == data.len || data.len - at == 3u64 { return }
+            fail invalid()
+        }
+        if data.len - at < 2u64 { fail invalid() }
+        let length = std.bytes.load_u16_be(data, at).to_u64()
+        at += 2u64
+        if length == 0u64 {
+            if data.len - at < 3u64 { fail invalid() }
+            let repeat = std.bytes.load_u16_be(data, at).to_u64()
+            if repeat == 0u64 { fail invalid() }
+            at += 3u64
+        } else {
+            if length > data.len - at { fail invalid() }
+            at += length
+        }
+    }
+    fail invalid()
 }
 
 // Standard IPS records (including RLE and optional final length). Only the
@@ -40,12 +78,17 @@ fn apply_ips(dst: std.os.Fd, data: [u8], bus: Bus, id: u64)
             let repeat = std.bytes.load_u16_be(data, at).to_u64()
             if repeat == 0u64 { fail invalid() }
             let fill = data[at + 2u64]
-            let chunk: [u8; 4096] = [fill; 4096]
-            let pos = 0u64
-            while pos < repeat {
-                let take = std.num.min(repeat - pos, 4096u64)
-                write_at(dst, offset + pos, chunk[0u64..take])?
-                pos += take
+            if repeat <= 64u64 {
+                let small: [u8; 64] = [fill; 64]
+                write_at(dst, offset, small[0u64..repeat])?
+            } else {
+                let chunk: [u8; 4096] = [fill; 4096]
+                let pos = 0u64
+                while pos < repeat {
+                    let take = std.num.min(repeat - pos, 4096u64)
+                    write_at(dst, offset + pos, chunk[0u64..take])?
+                    pos += take
+                }
             }
             at += 3u64
         } else {
@@ -66,7 +109,9 @@ pub fn patch_file(j: Job, dir: str, bus: Bus)
         fail Problem { en: "The IPS patch exceeds 64 MiB.", zh: "IPS 补丁超过 64 MiB" }
     }
     let data = std.bytes.Bytes.with_capacity(size)
-    if std.sys.Fs.read_at(patch, 0u64, size, mut data)? != size { fail invalid() }
+    read_exact_into(patch, 0u64, size, mut data)?
+    validate_ips(data.view_of())?
+
     let path = j.inputs[0u64]
     let src = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move src)
@@ -74,7 +119,7 @@ pub fn patch_file(j: Job, dir: str, bus: Bus)
     defer std.sys.Fs.close_quiet(move dst)
     let len = std.sys.Fs.stat_fd(src)?.len
     let m = Meter { id: j.id, total: len }
-    let buf = std.bytes.Bytes.with_capacity(IO_BUF_SIZE)
+    let buf = std.bytes.Bytes.with_capacity(io_buf_cap(len))
     transfer(src, dst, len, mut buf, mut m, bus, bus.language().text("Copying", "复制中"))?
     apply_ips(dst, data.view_of(), bus, j.id)?
     std.sys.Fs.sync(dst, .Ordered)?
@@ -89,14 +134,73 @@ struct Entry {
 fn read_exact(fd: std.os.Fd, at: u64, n: u64) -> std.bytes.Bytes
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let bytes = std.bytes.Bytes.with_capacity(n)
-    if std.sys.Fs.read_at(fd, at, n, mut bytes)? != n { fail invalid() }
+    read_exact_into(fd, at, n, mut bytes)?
     bytes
 }
 
+// Forbidden ASCII bytes in cross-platform filenames:
+//   LO (0..63):  0..31 (control), 34 '"', 42 '*', 47 '/', 58 ':', 60 '<', 62 '>', 63 '?'
+//   HI (64..127): 92 '\\' (bit 28), 124 '|' (bit 60), 127 DEL (bit 63)
+const FORBIDDEN_LO: u64 = 0xD400_8404_FFFF_FFFFu64
+const FORBIDDEN_HI: u64 = 0x9000_0000_1000_0000u64
+
+@inline
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+@cold
+priv fn is_windows_reserved_name(bytes: [u8]) -> bool {
+    let n = bytes.len
+    if n < 3u64 { return false }
+    if n == 3u64 || bytes[3u64] == 46u8 {
+        let a = ascii_upper_byte(bytes[0u64])
+        let b = ascii_upper_byte(bytes[1u64])
+        let c = ascii_upper_byte(bytes[2u64])
+        if (a == 67u8 && b == 79u8 && c == 78u8)
+            || (a == 80u8 && b == 82u8 && c == 78u8)
+            || (a == 65u8 && b == 85u8 && c == 88u8)
+            || (a == 78u8 && b == 85u8 && c == 76u8) {
+            return true
+        }
+    }
+    if n == 4u64 || (n > 4u64 && bytes[4u64] == 46u8) {
+        let d = bytes[3u64]
+        if d >= 49u8 && d <= 57u8 {
+            let a = ascii_upper_byte(bytes[0u64])
+            let b = ascii_upper_byte(bytes[1u64])
+            let c = ascii_upper_byte(bytes[2u64])
+            return (a == 67u8 && b == 79u8 && c == 77u8)
+                || (a == 76u8 && b == 80u8 && c == 84u8)
+        }
+    }
+    false
+}
+
+// Single-pass bitmask filename validation rejecting path separators, control
+// bytes, Windows forbidden glyphs, trailing dots/spaces, and reserved devices.
+@inline
 pub fn safe_entry_name(name: str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains("/") &&
-        !name.contains("\\") && !name.contains(":") && !name.ends_with(".") &&
-        !name.ends_with(" ") && name.len() <= 240u64
+    let bytes: [u8] = name
+    let n = bytes.len
+    if n == 0u64 || n > 240u64 { return false }
+    let last = bytes[n - 1u64]
+    if last == 46u8 || last == 32u8 { return false }
+    for i in 0u64..n {
+        let b = bytes[i]
+        if b < 64u8 {
+            if ((FORBIDDEN_LO >> b.to_u64()) & 1u64) != 0u64 { return false }
+        } else if b < 128u8 {
+            if ((FORBIDDEN_HI >> (b - 64u8).to_u64()) & 1u64) != 0u64 { return false }
+        }
+    }
+    if n >= 3u64 {
+        let first = bytes[0u64] & 0xDFu8
+        if first == 67u8 || first == 80u8 || first == 65u8 || first == 78u8 || first == 76u8 {
+            if is_windows_reserved_name(bytes) { return false }
+        }
+    }
+    true
 }
 
 // HFS0 offsets are relative to the end of the current directory header.
@@ -113,6 +217,7 @@ fn partition(fd: std.os.Fd, at: u64, size: u64) -> Vec<Entry>
     let table = read_exact(fd, at, start)?
     let bytes = table.view_of()
     let entries = Vec.with_capacity<Entry>(count)
+    let seen = Set.with_capacity<str>(count)
     for i in 0u64..count {
         let pos = 16u64 + i * 64u64
         let relative = std.bytes.load_u64_le(bytes, pos)
@@ -126,6 +231,7 @@ fn partition(fd: std.os.Fd, at: u64, size: u64) -> Vec<Entry>
         if hi >= start || hi - lo > 240u64 { fail invalid() }
         let name = std.text.from_utf8_slice(bytes[lo..hi]) ?? fail invalid()
         if !safe_entry_name(name) { fail invalid() }
+        if !seen.insert(std.text.ascii_lower_str(name)) { fail invalid() }
         entries.push(Entry { name: move name, start: at + start + relative, length: len })
     }
     entries
@@ -149,11 +255,13 @@ pub fn firmware(j: Job, dir: str, bus: Bus)
         let folder = join(dir, "${stem(input)}-update")
         std.sys.Fs.create_dir_mode(folder, 493u32)?
         let m = Meter { id: j.id, total: 0u64 }
+        let max_entry = 0u64
         for e in contents {
             if e.length > entry.length - m.total { fail invalid() }
             m.total += e.length
+            if e.length > max_entry { max_entry = e.length }
         }
-        let buf = std.bytes.Bytes.with_capacity(IO_BUF_SIZE)
+        let buf = std.bytes.Bytes.with_capacity(io_buf_cap(max_entry))
         for e in contents {
             let dst = std.sys.Fs.open(join(folder, e.name), .CreateNew)?
             defer std.sys.Fs.close_quiet(move dst)
@@ -162,7 +270,7 @@ pub fn firmware(j: Job, dir: str, bus: Bus)
                 guard(bus, j.id)?
                 buf.clear()
                 let n = std.num.min(e.length - done, IO_BUF_SIZE)
-                if std.sys.Fs.read_at(src, e.start + done, n, mut buf)? != n { fail invalid() }
+                read_exact_into(src, e.start + done, n, mut buf)?
                 std.sys.Fs.write_all(dst, buf.view_of())?
                 done += n
                 advance(mut m, bus, n, stage)?

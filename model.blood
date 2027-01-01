@@ -2,7 +2,7 @@ namespace blood_nx_batch
 
 pub const APP_NAME: str = "Blood NX Batch"
 pub const APP_BIN: str = "blood-nx-batch"
-pub const APP_VERSION: str = "0.2.0"
+pub const APP_VERSION: str = "0.2.1"
 pub const MAX_JOBS: u64 = 10
 pub const MAX_LEVEL: u64 = 19
 pub const DEFAULT_LEVEL: u64 = 18

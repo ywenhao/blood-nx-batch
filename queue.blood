@@ -25,6 +25,7 @@ pub struct Bus {
     lang_code: std.sync.Atomic<u64>
     requests: std.sync.Channel<Request>
     events: std.sync.Channel<Event>
+    cancel_count: std.sync.Atomic<u64>
     cancelled: std.sync.Mutex<Set<u64>>
     scan_epoch: std.sync.Atomic<u64>
 }
@@ -34,6 +35,7 @@ pub fn Bus.open(lang: Language) -> Bus {
         lang_code: std.sync.Atomic.new<u64>(if lang == .Chinese { 1u64 } else { 0u64 }),
         requests: std.sync.Channel.new<Request>(0u64),
         events: std.sync.Channel.new<Event>(0u64),
+        cancel_count: std.sync.Atomic.new<u64>(0u64),
         cancelled: std.sync.Mutex.new(Set.new<u64>()),
         scan_epoch: std.sync.Atomic.new<u64>(0u64),
     }
@@ -48,16 +50,20 @@ pub fn Bus.set_language(bus: Bus, lang: Language) {
 }
 
 pub fn Bus.release(move bus: Bus) {
-    let Bus { lang_code, requests, events, cancelled, scan_epoch } = move bus
+    let Bus { lang_code, requests, events, cancel_count, cancelled, scan_epoch } = move bus
     let _ = std.sync.Atomic.into_inner(move lang_code)
     std.sync.Channel.release(move requests)
     std.sync.Channel.release(move events)
+    let _ = std.sync.Atomic.into_inner(move cancel_count)
     let _ = std.sync.Mutex.into_inner(move cancelled)
     let _ = std.sync.Atomic.into_inner(move scan_epoch)
 }
 
+// Lock-free fast path on hot worker I/O loops when no cancellations are active.
+@inline
 pub fn stopped(bus: Bus, id: u64) -> bool {
     if bus.requests.is_closed() { return true }
+    if bus.cancel_count.load(.Acquire) == 0u64 { return false }
     bus.cancelled.with { mut ids => ids.contains(id) }
 }
 
@@ -86,7 +92,7 @@ priv fn dec_phase(mut s: State, phase: Phase) {
 }
 
 pub fn rebuild_index(mut s: State) {
-    s.row_index = Map.new<u64, u64>()
+    s.row_index = Map.with_capacity<u64, u64>(s.rows.len())
     s.waiting_count = 0u64
     s.active_count = 0u64
     s.done_count = 0u64
@@ -167,10 +173,20 @@ pub fn count_phase(s: State, phase: Phase) -> u64 {
 }
 
 pub fn clear_finished(mut s: State) {
+    ensure_index(mut s)
+    let finished = s.done_count + s.error_count + s.cancelled_count
+    if finished == 0u64 { return }
     s.rows.retain { row => row.phase == .Waiting || active(row.phase) }
     rebuild_index(mut s)
-    s.page = 0u64
-    s.focus = 0u64
+    if s.rows.is_empty() {
+        s.page = 0u64
+    } else {
+        let last_page = (s.rows.len() - 1u64) / PAGE_SIZE
+        if s.page > last_page { s.page = last_page }
+    }
+    if s.focus != 0u64 && s.row_index.lookup(s.focus).is_none() {
+        s.focus = 0u64
+    }
     s.notice = ""
 }
 
@@ -179,6 +195,7 @@ pub fn dispatch(mut s: State, bus: Bus, now: u64) {
     let busy = s.active_count
     if s.waiting_count > 0u64 && busy < s.prefs.parallel {
         let threads = threads_for(s.cpu, s.prefs.parallel)
+        let working_stage = if s.lang == .Chinese { "进行中" } else { "Working" }
         let start = if s.running {
             std.num.min(s.dispatch_cursor, s.rows.len())
         } else {
@@ -199,11 +216,15 @@ pub fn dispatch(mut s: State, bus: Bus, now: u64) {
             s.rows[i].retry_pending = false
             s.rows[i].job.threads = threads
             s.rows[i].job.level = s.prefs.level
-            s.rows[i].job.engine = s.engine.clone()
-            s.rows[i].job.out = s.prefs.out.clone()
+            if s.rows[i].job.engine != s.engine {
+                s.rows[i].job.engine = s.engine.clone()
+            }
+            if s.rows[i].job.out != s.prefs.out {
+                s.rows[i].job.out = s.prefs.out.clone()
+            }
             s.rows[i].started = now
             s.rows[i].elapsed = 0u64
-            s.rows[i].stage = s.lang.text("Working", "进行中")
+            s.rows[i].stage = working_stage.clone()
             set_row_phase(mut s, i, .Running)
             let _ = bus.requests.send(Request.Run { job: s.rows[i].job.clone() })
             busy += 1u64
@@ -225,15 +246,23 @@ pub fn cancel(mut s: State, bus: Bus, id: u64) {
         s.running = false
         let _ = bus.scan_epoch.fetch_add(1u64, .AcqRel)
         s.notice = s.lang.text("Queue canceled.", "已取消队列")
+        let stopping = Vec.new<u64>()
         for i in 0u64..s.rows.len() {
             let phase = s.rows[i].phase
             if phase == .Waiting {
                 set_row_phase(mut s, i, .Cancelled)
                 s.rows[i].retry_pending = false
             } else if phase == .Running {
-                let job_id = s.rows[i].job.id
+                stopping.push(s.rows[i].job.id)
                 set_row_phase(mut s, i, .Stopping)
-                bus.cancelled.with { mut ids => let _ = ids.insert(job_id) }
+            }
+        }
+        if !stopping.is_empty() {
+            bus.cancelled.with { mut ids =>
+                for job_id in stopping {
+                    let _ = ids.insert(job_id)
+                }
+                bus.cancel_count.store(ids.len(), .Release)
             }
         }
         return
@@ -245,7 +274,10 @@ pub fn cancel(mut s: State, bus: Bus, id: u64) {
             s.rows[i].retry_pending = false
         } else if phase == .Running {
             set_row_phase(mut s, i, .Stopping)
-            bus.cancelled.with { mut ids => let _ = ids.insert(id) }
+            bus.cancelled.with { mut ids =>
+                let _ = ids.insert(id)
+                bus.cancel_count.store(ids.len(), .Release)
+            }
         }
     }
 }
@@ -289,12 +321,17 @@ pub fn retry(mut s: State, id: u64) {
 pub fn enqueue(mut s: State, move jobs: Vec<Job>, note: str) {
     ensure_index(mut s)
     let added = 0u64
-    let seen = Set.new<str>()
-    for row in s.rows {
-        if row.phase == .Waiting || active(row.phase) {
-            let _ = seen.insert(job_key(row.job))
+    let existing_live = s.waiting_count + s.active_count
+    let seen = Set.with_capacity<str>(existing_live + jobs.len())
+    if existing_live > 0u64 {
+        for row in s.rows {
+            if row.phase == .Waiting || active(row.phase) {
+                let _ = seen.insert(job_key(row.job))
+            }
         }
     }
+    s.rows.reserve(jobs.len())
+    s.row_index.reserve(jobs.len())
     for job in move jobs {
         if !seen.insert(job_key(job)) { continue }
         let assigned = job
@@ -303,11 +340,21 @@ pub fn enqueue(mut s: State, move jobs: Vec<Job>, note: str) {
         push_row(mut s, Row { job: move assigned })
         added += 1u64
     }
-    s.notice = s.lang.text("Added $added  $note", "新增 $added 项  $note")
+    s.notice = if note.is_empty() {
+        s.lang.text("Added $added", "新增 $added 项")
+    } else {
+        s.lang.text("Added $added  $note", "新增 $added 项  $note")
+    }
     if added > 0u64 { s.page = (s.rows.len() - 1u64) / PAGE_SIZE }
 }
 
 fn job_key(job: Job) -> str {
+    if job.inputs.len() == 1u64 {
+        if job.patch.is_empty() {
+            return "${job.tool.key}\0\0${job.inputs[0u64]}"
+        }
+        return "${job.tool.key}\0${job.patch}\0${job.inputs[0u64]}"
+    }
     "${job.tool.key}\0${job.patch}\0${std.text.join(job.inputs, "\0")}"
 }
 
@@ -330,7 +377,12 @@ pub fn receive(mut s: State, bus: Bus, move event: Event, now: u64) {
             }
         }
         .Finished { id, phase, detail } => {
-            bus.cancelled.with { mut ids => let _ = ids.remove(id) }
+            if bus.cancel_count.load(.Acquire) > 0u64 {
+                bus.cancelled.with { mut ids =>
+                    let _ = ids.remove(id)
+                    bus.cancel_count.store(ids.len(), .Release)
+                }
+            }
             if s.row_index.lookup(id) is .Some(i) {
                 set_row_phase(mut s, i, phase)
                 s.rows[i].elapsed = now - std.num.min(now, s.rows[i].started)

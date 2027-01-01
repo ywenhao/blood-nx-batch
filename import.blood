@@ -42,12 +42,22 @@ priv fn staging_name(name: str) -> bool {
     name.starts_with(".blood-nx-batch-") || name.starts_with(".nx-batch-")
 }
 
+priv fn same_dir_path(a: str, b: str) -> bool {
+    if b.is_empty() { return false }
+    if std.os.target() is .Windows || std.os.target() is .MacOs {
+        std.text.lower(a) == b
+    } else {
+        a == b
+    }
+}
+
 // Directory traversal runs on the same worker pool as conversions. Each directory
 // entry is checked without following symlinks, including links back to the root.
 // Children of already-resolved directories skip redundant resolve() syscalls.
 pub fn collect(batch: Import, bus: Bus) -> Event needs { std.sys.Fs } {
     let lang = bus.language()
     let epoch = batch.epoch
+    let dir_tool = accepts_dir(batch.tool.op)
     let pending = Vec.with_capacity<ScanItem>(batch.paths.len())
     for p in batch.paths {
         pending.push(ScanItem { path: p.clone(), resolved: false })
@@ -57,8 +67,13 @@ pub fn collect(batch: Import, bus: Bus) -> Event needs { std.sys.Fs } {
     let skipped = 0u64
     let unreadable = 0u64
     let first_error = ""
-    let ignored = if batch.out.is_empty() { "" } else {
+    let ignored_raw = if batch.out.is_empty() { "" } else {
         std.sys.Fs.resolve(batch.out) ?? batch.out.clone()
+    }
+    let ignored = if std.os.target() is .Windows || std.os.target() is .MacOs {
+        std.text.lower(ignored_raw)
+    } else {
+        move ignored_raw
     }
     while !pending.is_empty() && !bus.requests.is_closed() {
         if epoch != bus.scan_epoch.load(.Acquire) {
@@ -72,6 +87,11 @@ pub fn collect(batch: Import, bus: Bus) -> Event needs { std.sys.Fs } {
                 continue
             }
         }
+        // Skip incompatible regular files before resolving or populating `visited`.
+        if info.kind is .File && (dir_tool || !compatible(batch.tool, item.path)) {
+            skipped += 1u64
+            continue
+        }
         let full = if item.resolved {
             item.path
         } else {
@@ -79,7 +99,7 @@ pub fn collect(batch: Import, bus: Bus) -> Event needs { std.sys.Fs } {
         }
         if !visited.insert(full.clone()) { continue }
         if info.kind is .Dir {
-            if accepts_dir(batch.tool.op) {
+            if dir_tool {
                 paths.push(move full)
                 continue
             }
@@ -93,11 +113,12 @@ pub fn collect(batch: Import, bus: Bus) -> Event needs { std.sys.Fs } {
             for e in entries {
                 if e.kind is .Symlink || staging_name(e.name) { continue }
                 let child = join(full, e.name)
-                if e.kind is .Dir && (ignored_dir_name(e.name) || child == ignored) { continue }
+                if e.kind is .Dir && (ignored_dir_name(e.name) || same_dir_path(child, ignored)) {
+                    continue
+                }
                 pending.push(ScanItem { path: move child, resolved: true })
             }
-        } else if info.kind is .File && !accepts_dir(batch.tool.op) &&
-            compatible(batch.tool, full) && full != batch.patch {
+        } else if info.kind is .File && !dir_tool && full != batch.patch {
             paths.push(move full)
         } else {
             skipped += 1u64

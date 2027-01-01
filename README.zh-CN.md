@@ -46,7 +46,7 @@ Blood NX Batch 是一款完全使用 [Blood 0.0.30](https://github.com/anomalyco
 
 ![压缩等级说明浮层，对比快速 3 级与标准 18 级](docs/level-help.png)
 
-界面偏好（暗色/浅色、主题色、语言模式、压缩等级、并发上限与输出目录）以原子写入方式保存在系统配置目录下的 `blood-nx-batch/settings.json`（首次启动自动兼容读取旧版 `nx-batch/settings.json`）。命令行始终跟随系统语言并使用独立默认参数。
+界面偏好（系统/暗色/浅色、主题色、语言模式、压缩等级、并发上限与输出目录）以原子写入方式保存在系统配置目录下的 `blood-nx-batch/settings.json`（首次启动自动兼容读取旧版 `nx-batch/settings.json`）。命令行始终跟随系统语言并使用独立默认参数。
 
 [nsz](https://github.com/nicoboss/nsz/blob/9223a3ad2d1a2c9cd5501ad45c5f49f78f8cec6b/nsz/ParseArguments.py#L9-L37) 与 [rom-converto](https://github.com/DevYukine/rom-converto/blob/b0a14ba06d71d7274dbb22702ebb7d23b869c388/docs/consoles/switch.md) 均将 NSP/XCI 压缩默认等级设为 18。内置转换程序将[上限限制在 19 级](https://github.com/DeLFuS77/NXPress/blob/1.7.45/internal/jobs/options.go#L596-L599)，并以[3 级作为快速预设](https://github.com/DeLFuS77/NXPress/blob/1.7.45/frontend/js/09-options.js#L94-L99)。
 

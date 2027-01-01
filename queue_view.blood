@@ -11,66 +11,135 @@ fn status(row: Row, lang: Language) -> str {
     }
 }
 
-fn rate(row: Row) -> str {
+pub fn rate(row: Row) -> str {
     if row.elapsed < 1000000u64 || row.bytes == 0u64 { return row.stage.clone() }
-    let speed = row.bytes.to_f64() * 1000000000.0 / row.elapsed.to_f64() / 1048576.0
-    "${speed.to_u64()} MiB/s"
+    let bps = row.bytes.to_f64() * 1000000000.0 / row.elapsed.to_f64()
+    if bps < 1048576.0 {
+        let kib = std.num.max(1u64, (bps / 1024.0 + 0.5).to_u64())
+        return "$kib KiB/s"
+    }
+    let mib = bps / 1048576.0
+    if mib < 10.0 {
+        let tenths = (mib * 10.0 + 0.5).to_u64()
+        return "${tenths / 10u64}.${tenths % 10u64} MiB/s"
+    }
+    "${mib.to_u64()} MiB/s"
 }
 
-fn queue_row(row: Row, mut v: ui.View<Msg>, expanded: bool, lang: Language, p: Palette) {
+@derive(Copy)
+priv struct RowStyles {
+    file_bg: ui.StyleId
+    name_txt: ui.StyleId
+    subtle: ui.StyleId
+    track_bg: ui.StyleId
+    border: ui.StyleId
+    act_body: ui.StyleId
+    act_retry: ui.StyleId
+    act_muted: ui.StyleId
+    act_accent: ui.StyleId
+    act_danger: ui.StyleId
+    detail_accent: ui.StyleId
+    detail_danger: ui.StyleId
+    detail_muted: ui.StyleId
+}
+
+priv fn action_style(mut v: ui.View<Msg>, ink: u32, p: Palette) -> ui.StyleId {
+    v.style(ui.Style {
+        font: font(13.0, false),
+        color: .Some(color(ink)),
+        radius: 5.0,
+        bg: .Some(color(p.panel)),
+        hover_bg: .Some(color(p.hover)),
+        pressed_bg: .Some(color(p.pressed)),
+        pad: ui.Insets.xy(7.0, 5.0),
+    })
+}
+
+priv fn make_row_styles(mut v: ui.View<Msg>, p: Palette) -> RowStyles {
+    let file_bg = click_style(mut v, p.panel, p.hover, p.pressed, p.panel, 5.0)
+    let name_txt = type_style(mut v, 13.0, p.text, false)
+    let subtle = type_style(mut v, 12.0, p.muted, false)
+    let track_bg = surface(mut v, p.line, 3.0, p.line)
+    let border = surface(mut v, p.line, 0.0, p.line)
+    let act_body = action_style(mut v, p.body, p)
+    let act_retry = action_style(mut v, p.retry, p)
+    let act_muted = action_style(mut v, p.muted, p)
+    let act_accent = action_style(mut v, p.accent, p)
+    let act_danger = action_style(mut v, p.danger, p)
+    let detail_accent = type_style(mut v, 12.0, p.accent, false)
+    let detail_danger = type_style(mut v, 12.0, p.danger, false)
+    let detail_muted = type_style(mut v, 12.0, p.muted, false)
+    RowStyles {
+        file_bg,
+        name_txt,
+        subtle,
+        track_bg,
+        border,
+        act_body,
+        act_retry,
+        act_muted,
+        act_accent,
+        act_danger,
+        detail_accent,
+        detail_danger,
+        detail_muted,
+    }
+}
+
+fn queue_row(row: Row, mut v: ui.View<Msg>, expanded: bool, lang: Language, p: Palette, rs: RowStyles) {
     let id = row.job.id
-    let ink = if row.phase == .Error { p.danger }
-        else if active(row.phase) || row.phase == .Done { p.accent }
-        else { p.muted }
+    let is_err = row.phase == .Error
+    let is_hi = active(row.phase) || row.phase == .Done
+    let ink = if is_err { p.danger } else if is_hi { p.accent } else { p.muted }
+    let status_st = if is_err { rs.act_danger } else if is_hi { rs.act_accent } else { rs.act_muted }
+    let detail_st = if is_err { rs.detail_danger } else if is_hi { rs.detail_accent } else { rs.detail_muted }
     let width = v.width()
     let track = if width < 920.0 { 88.0f32 } else { 130.0f32 }
     let file_w = std.num.max(80.0f32, width - track - 525.0)
     v.col_ix(id, ui.Box { gap: 2.0 }) { mut v =>
         v.row("entry", ui.Box { h: fixed(41.0), gap: 12.0, align: .Center }) { mut v =>
-            let bg = click_style(mut v, p.panel, p.hover, p.pressed, p.panel, 5.0)
-            v.row("file", ui.Box { w: .Fill, h: fixed(34.0), style: bg, gap: 9.0, align: .Center }) { mut v =>
+            v.row("file", ui.Box { w: .Fill, h: fixed(34.0), style: rs.file_bg, gap: 9.0, align: .Center }) { mut v =>
                 v.on_click(.Show { id })
                 icon(mut v, "file", .File, 16.0, color(p.muted))
                 let name = shorten(mut v, base(row.job.inputs[0u64]), 13.0, file_w)
-                label(mut v, "name", name, 13.0, p.text, false)
+                v.text("name", name, rs.name_txt)
             }
-            let subtle = type_style(mut v, 12.0, p.muted, false)
-            v.text_box("task", row.job.tool.title, fixed(130.0), .Hug, subtle)
-            let speed = if active(row.phase) || row.phase == .Done { rate(row) } else { "" }
+            v.text_box("task", row.job.tool.title, fixed(130.0), .Hug, rs.subtle)
+            let speed = if is_hi { rate(row) } else { "" }
             let summary = shorten(mut v, speed, 12.0, 86.0)
-            v.text_box("rate", summary, fixed(86.0), .Hug, subtle)
-            let track_bg = surface(mut v, p.line, 3.0, p.line)
-            v.row("track", ui.Box { w: fixed(track), h: fixed(5.0), style: track_bg }) { mut v =>
+            v.text_box("rate", summary, fixed(86.0), .Hug, rs.subtle)
+            v.row("track", ui.Box { w: fixed(track), h: fixed(5.0), style: rs.track_bg }) { mut v =>
                 if row.percent > 0u64 {
                     bar(mut v, "progress", fixed(track * row.percent.to_f32() / 100.0), 5.0, ink, 3.0)
                 }
             }
             v.row("status", ui.Box { w: fixed(68.0), justify: .Center }) { mut v =>
-                text_action(mut v, "value", status(row, lang), ink, p, .Show { id })
+                v.button_box("value", status(row, lang), .Hug, fixed(29.0), status_st, .Show { id })
             }
             v.row("actions", ui.Box { w: fixed(53.0), justify: .End }) { mut v =>
                 if row.phase == .Done {
-                    text_action(mut v, "open", lang.text("Show", "定位"), p.body, p, .Reveal { id })
+                    v.button_box("open", lang.text("Show", "定位"), .Hug, fixed(29.0), rs.act_body, .Reveal { id })
                 } else if row.phase == .Error || row.phase == .Cancelled {
-                    text_action(mut v, "retry", lang.text("Retry", "重试"), p.retry, p, .Retry { id })
+                    v.button_box("retry", lang.text("Retry", "重试"), .Hug, fixed(29.0), rs.act_retry, .Retry { id })
                 } else {
-                    text_action(mut v, "cancel", lang.text("Cancel", "取消"), p.muted, p, .Cancel { id })
+                    v.button_box("cancel", lang.text("Cancel", "取消"), .Hug, fixed(29.0), rs.act_muted, .Cancel { id })
                 }
             }
         }
-        if expanded || row.phase == .Error {
+        if expanded || is_err {
             let message = if row.result.is_empty() {
                 std.text.join(row.job.inputs, "  ·  ")
             } else {
                 row.result.clone()
             }
             let detail = if expanded { message } else { shorten(mut v, message, 12.0, width - 120.0) }
-            let st = type_style(mut v, 12.0, ink, false)
-            v.text_box("detail", detail, .Fill, .Hug, st)
-            v.on_click(.Show { id })
+            v.row("detail-row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.on_click(.Show { id })
+                v.text_box("detail", detail, .Fill, .Hug, detail_st)
+            }
             v.rect("pad", ui.Box { h: fixed(6.0) })
         }
-        bar(mut v, "border", .Fill, 1.0, p.line, 0.0)
+        v.rect("border", ui.Box { w: .Fill, h: fixed(1.0), style: rs.border })
     }
 }
 
@@ -137,10 +206,11 @@ pub fn queue_view(s: State, mut v: ui.View<Msg>, p: Palette) {
                 label(mut v, "sub", tip, 12.0, p.muted, false)
             }
         } else {
+            let rs = make_row_styles(mut v, p)
             v.scroll("tasks-${s.page}", ui.Box { h: .Fill }) { mut v =>
                 let start = s.page * PAGE_SIZE
                 for i in start..std.num.min(s.rows.len(), start + PAGE_SIZE) {
-                    queue_row(s.rows[i], mut v, s.focus == s.rows[i].job.id, s.lang, p)
+                    queue_row(s.rows[i], mut v, s.focus == s.rows[i].job.id, s.lang, p, rs)
                 }
             }
             if !s.notice.is_empty() || s.scanning > 0u64 {

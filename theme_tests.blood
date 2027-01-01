@@ -45,6 +45,9 @@ test "theme mode and accent parsing handle case, whitespace, and unknown values"
 
     assert parse_windows_light_reg("    AppsUseLightTheme    REG_DWORD    0x1\n") == .Some(.Light)
     assert parse_windows_light_reg("    AppsUseLightTheme    REG_DWORD    0x0\n") == .Some(.Dark)
+    assert parse_windows_light_reg("    AppsUseLightTheme    REG_DWORD    0x00000001\n") == .Some(.Light)
+    assert parse_windows_light_reg("    AppsUseLightTheme    REG_DWORD    0x00000000\n") == .Some(.Dark)
+    assert parse_windows_light_reg("AppsUseLightTheme\tREG_DWORD\t0X00000001\n") == .Some(.Light)
     assert parse_windows_light_reg("unrelated\n") == .None
 
     assert Accent.parse("red") == .Red

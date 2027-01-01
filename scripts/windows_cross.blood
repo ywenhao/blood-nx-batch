@@ -22,6 +22,20 @@ fn run(program: str, move args: Vec<str>, cwd: str)
     }
 }
 
+fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(4194304u64)
+    let h = std.crypto.Sha256.new()
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_some_max(fd, mut buf, 4194304u64)?
+        if n == 0u64 { break }
+        h.update(buf.view_of())
+    }
+    std.enc.hex_str(h.finish())
+}
+
 fn ensure_mingw(work_dir: str) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     if std.sys.Env.var_non_empty("LLVM_MINGW_ROOT") is .Some(existing) {
@@ -36,13 +50,13 @@ fn ensure_mingw(work_dir: str) -> str
         let dl = dl_tmp.join(MINGW_ARCHIVE)?
         let url = "https://github.com/mstorsjo/llvm-mingw/releases/download/$MINGW_VERSION/$MINGW_ARCHIVE"
         run("curl", ["-fsSL", "--retry", "3", "--max-time", "300", "-o", dl.clone(), url], "")?
-        let sum = std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(dl)?))
+        let sum = sha256_file(dl)?
         if sum != MINGW_SHA256 {
             fail std.sys.io(.Invalid, "LLVM-MinGW SHA-256 mismatch: $sum")
         }
         std.sys.Fs.rename(dl, cached)?
     } else {
-        let sum = std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(cached)?))
+        let sum = sha256_file(cached)?
         if sum != MINGW_SHA256 {
             fail std.sys.io(.Invalid, "Cached LLVM-MinGW SHA-256 mismatch: $sum")
         }
@@ -107,7 +121,17 @@ fn cross_build()
 
     run(
         "blood",
-        ["build", "--frozen", "--emit", "ir", "--target", "x86_64-pc-windows-msvc", "-o", ir_dir.clone()],
+        [
+            "build",
+            "--frozen",
+            "--release",
+            "--emit",
+            "ir",
+            "--target",
+            "x86_64-pc-windows-msvc",
+            "-o",
+            ir_dir.clone(),
+        ],
         "",
     )?
     std.sys.Fs.make_dir_all(obj_dir)?

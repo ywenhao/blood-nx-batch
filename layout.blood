@@ -1,30 +1,10 @@
-namespace nxbatch
-
-pub const BG: u32 = 0x101317
-pub const PANEL: u32 = 0x191d23
-pub const LINE: u32 = 0x30363e
-pub const HOVER: u32 = 0x272e37
-pub const TEXT: u32 = 0xf0f3f6
-pub const BODY: u32 = 0xcbd1db
-pub const MUTED: u32 = 0x94a0b2
-pub const MINT: u32 = 0x60e2c0
-pub const VIOLET: u32 = 0xb6a1ff
-pub const BLUE: u32 = 0x82bcff
-pub const RED: u32 = 0xff9293
+namespace blood_nx_batch
 
 pub fn color(hex: u32) -> ui.Color {
-    ui.Color.srgb((hex >> 16).to_u8(), ((hex >> 8) & 255).to_u8(), (hex & 255).to_u8(), 1.0)
+    ui.Color.srgb((hex >> 16u32).to_u8(), ((hex >> 8u32) & 255u32).to_u8(), (hex & 255u32).to_u8(), 1.0)
 }
 
 pub fn fixed(pt: f32) -> ui.Sizing { .Fixed { pt } }
-
-fn tone(col: u64) -> u32 {
-    if col == 0 { MINT } else if col == 1 { VIOLET } else { BLUE }
-}
-
-fn shade(col: u64) -> u32 {
-    if col == 0 { 0x193c36 } else if col == 1 { 0x352c4c } else { 0x203550 }
-}
 
 pub fn font(size: f32, bold: bool) -> ui.Font {
     ui.Font.sized(size, if bold { ui.FACE_USER + 1 } else { ui.FACE_USER })
@@ -41,8 +21,10 @@ pub fn label(mut v: ui.View<Msg>, key: str, text: str, size: f32, ink: u32, bold
 
 pub fn surface(mut v: ui.View<Msg>, bg: u32, radius: f32, border: u32) -> ui.StyleId {
     v.style(ui.Style {
-        bg: .Some(color(bg)), radius,
-        border: .Some(color(border)), border_w: if border == bg { 0.0 } else { 1.0 }
+        bg: .Some(color(bg)),
+        radius,
+        border: .Some(color(border)),
+        border_w: if border == bg { 0.0 } else { 1.0 },
     })
 }
 
@@ -55,29 +37,60 @@ pub fn spacer(mut v: ui.View<Msg>) {
     v.rect("space", ui.Box { w: .Fill, h: fixed(1.0) })
 }
 
-pub fn click_style(mut v: ui.View<Msg>, bg: u32, hover: u32, border: u32, radius: f32) -> ui.StyleId {
+pub fn click_style(
+    mut v: ui.View<Msg>,
+    bg: u32,
+    hover: u32,
+    pressed: u32,
+    border: u32,
+    radius: f32,
+) -> ui.StyleId {
     v.style(ui.Style {
-        bg: .Some(color(bg)), hover_bg: .Some(color(hover)), pressed_bg: .Some(color(0x33404a)),
-        radius, border: .Some(color(border)), border_w: if border == bg { 0.0 } else { 1.0 }
+        bg: .Some(color(bg)),
+        hover_bg: .Some(color(hover)),
+        pressed_bg: .Some(color(pressed)),
+        radius,
+        border: .Some(color(border)),
+        border_w: if border == bg { 0.0 } else { 1.0 },
     })
 }
 
-pub fn text_action(mut v: ui.View<Msg>, key: str, name: str, ink: u32, move msg: Msg) {
+pub fn text_action(mut v: ui.View<Msg>, key: str, name: str, ink: u32, p: Palette, move msg: Msg) {
     let st = v.style(ui.Style {
-        font: font(13.0, false), color: .Some(color(ink)), radius: 5.0,
-        bg: .Some(color(PANEL)), hover_bg: .Some(color(HOVER)), pad: ui.Insets.xy(7.0, 5.0)
+        font: font(13.0, false),
+        color: .Some(color(ink)),
+        radius: 5.0,
+        bg: .Some(color(p.panel)),
+        hover_bg: .Some(color(p.hover)),
+        pressed_bg: .Some(color(p.pressed)),
+        pad: ui.Insets.xy(7.0, 5.0),
     })
     v.button_box(key, name, .Hug, fixed(29.0), st, move msg)
 }
 
-pub fn button(mut v: ui.View<Msg>, key: str, name: str, mark: Glyph, primary: bool, move msg: Msg) {
-    let st = if primary { click_style(mut v, MINT, 0x85ecd2, MINT, 8.0) }
-        else { click_style(mut v, 0x242a33, 0x313944, 0x39414e, 8.0) }
-    let ink: u32 = if primary { 0x0c312a } else { TEXT }
+pub fn button(
+    mut v: ui.View<Msg>,
+    key: str,
+    name: str,
+    mark: Glyph,
+    primary: bool,
+    p: Palette,
+    move msg: Msg,
+) {
+    let st = if primary {
+        click_style(mut v, p.accent_brand, p.accent_hover, p.accent_pressed, p.accent_brand, 8.0)
+    } else {
+        click_style(mut v, p.secondary_bg, p.secondary_hover, p.pressed, p.secondary_border, 8.0)
+    }
+    let ink = if primary { p.accent_on } else { p.text }
     let width = if primary { 138.0f32 } else { 114.0f32 }
     let box = ui.Box {
-        w: fixed(width), h: fixed(if primary { 40.0 } else { 36.0 }),
-        gap: 7.0, style: st, align: .Center, justify: .Center
+        w: fixed(width),
+        h: fixed(if primary { 40.0 } else { 36.0 }),
+        gap: 7.0,
+        style: st,
+        align: .Center,
+        justify: .Center,
     }
     v.row(key, box) { mut v =>
         v.on_click(move msg)
@@ -87,176 +100,426 @@ pub fn button(mut v: ui.View<Msg>, key: str, name: str, mark: Glyph, primary: bo
 }
 
 pub fn shorten(mut v: ui.View<Msg>, text: str, size: f32, width: f32) -> str {
+    if width <= size { return "…" }
     let f = font(size, false)
     let n = text.len()
-    if n < 512 && v.measure_text(text, f) <= width { return text.clone() }
+    if n < 512u64 && v.measure_text(text, f) <= width { return text.clone() }
     let hi = std.num.min(n, 512u64)
     let lo = 0u64
-    while lo + 1 < hi {
-        let mid = lo + (hi - lo) / 2
+    let limit = width - size - 4.0
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
         let end = text.floor_char_boundary(mid)
-        if v.measure_text(text[0..end], f) <= width - size - 4.0 { lo = mid }
-        else { hi = mid }
+        let slice: view str = text[0u64..end]
+        if v.measure_text(slice, f) <= limit { lo = mid } else { hi = mid }
     }
-    let prefix = text[0..text.floor_char_boundary(lo)]
+    let prefix: view str = text[0u64..text.floor_char_boundary(lo)]
     "$prefix…"
 }
 
-fn stepper(mut v: ui.View<Msg>, key: str, title: str, value: u64, parallel: bool) {
-    let st = surface(mut v, PANEL, 7.0, LINE)
-    v.row(key, ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
-        label(mut v, "label", title, 13.0, BODY, false)
+fn mode_chip(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    mark: Glyph,
+    active_chip: bool,
+    p: Palette,
+    move msg: Msg,
+) {
+    let st = if active_chip {
+        click_style(mut v, p.accent_shade, p.accent_shade, p.accent_shade, p.accent_shade_border, 6.0)
+    } else {
+        click_style(mut v, p.control, p.hover, p.pressed, p.control, 6.0)
+    }
+    let ink = if active_chip { p.accent } else { p.body }
+    v.row(key, ui.Box {
+        w: .Fill,
+        h: fixed(28.0),
+        gap: 6.0,
+        style: st,
+        align: .Center,
+        justify: .Center,
+    }) { mut v =>
+        v.on_click(move msg)
+        icon(mut v, "ic", mark, 14.0, color(ink))
+        label(mut v, "txt", text, 12.0, ink, active_chip)
+    }
+}
+
+fn accent_chip(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    accent: Accent,
+    selected: bool,
+    p: Palette,
+) {
+    let st = if selected {
+        click_style(mut v, p.accent_shade, p.accent_shade, p.accent_shade, p.accent_shade_border, 6.0)
+    } else {
+        click_style(mut v, p.control, p.hover, p.pressed, p.control, 6.0)
+    }
+    let ink = if selected { p.accent } else { p.body }
+    let dot_fill = accent.swatch()
+    let dot_st = v.style(ui.Style {
+        bg: .Some(color(dot_fill)),
+        radius: 5.0,
+        border: .Some(color(if selected { p.text } else { dot_fill })),
+        border_w: if selected { 1.0 } else { 0.0 },
+    })
+    v.row(key, ui.Box {
+        w: .Fill,
+        h: fixed(28.0),
+        gap: 6.0,
+        style: st,
+        align: .Center,
+        justify: .Center,
+    }) { mut v =>
+        v.on_click(.SetAccent { accent })
+        v.rect("dot", ui.Box { w: fixed(10.0), h: fixed(10.0), style: dot_st })
+        label(mut v, "txt", text, 12.0, ink, selected)
+    }
+}
+
+fn lang_chip(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    selected: bool,
+    p: Palette,
+    move msg: Msg,
+) {
+    let st = if selected {
+        click_style(mut v, p.accent_shade, p.accent_shade, p.accent_shade, p.accent_shade_border, 6.0)
+    } else {
+        click_style(mut v, p.control, p.hover, p.pressed, p.control, 6.0)
+    }
+    let ink = if selected { p.accent } else { p.body }
+    v.row(key, ui.Box {
+        w: .Fill,
+        h: fixed(28.0),
+        style: st,
+        align: .Center,
+        justify: .Center,
+    }) { mut v =>
+        v.on_click(move msg)
+        label(mut v, "txt", text, 12.0, ink, selected)
+    }
+}
+
+fn stepper(mut v: ui.View<Msg>, key: str, title: str, value: u64, parallel: bool, p: Palette) {
+    let st = surface(mut v, p.control, 7.0, p.line)
+    v.row(key, ui.Box { w: .Hug, gap: 9.0, align: .Center }) { mut v =>
+        label(mut v, "label", title, 13.0, p.body, false)
         if !parallel {
             let help = v.style(ui.Style {
-                font: ui.Font.aligned(14.0, ui.FACE_BOLD, .Center), text_align: .Some(.Center),
-                pad: ui.Insets.zero(), radius: 10.0,
-                bg: .Some(color(PANEL)), hover_bg: .Some(color(0x20493f)),
-                color: .Some(color(BODY)), hover_color: .Some(color(MINT)),
-                border: .Some(color(0x526071)), hover_border: .Some(color(MINT)), border_w: 1.0
+                font: ui.Font.aligned(13.0, ui.FACE_BOLD, .Center),
+                text_align: .Some(.Center),
+                pad: ui.Insets.zero(),
+                radius: 10.0,
+                bg: .Some(color(p.control)),
+                hover_bg: .Some(color(p.accent_help_hover)),
+                color: .Some(color(p.body)),
+                hover_color: .Some(color(p.accent)),
+                border: .Some(color(p.help_border)),
+                hover_border: .Some(color(p.accent)),
+                border_w: 1.0,
             })
             v.button_box("help", "?", fixed(20.0), fixed(20.0), help, .Help)
         }
         v.row("step", ui.Box {
-            w: fixed(104.0), h: fixed(33.0), align: .Center, justify: .Center, style: st
+            w: fixed(102.0),
+            h: fixed(33.0),
+            align: .Center,
+            justify: .Center,
+            style: st,
         }) { mut v =>
             let btn = v.style(ui.Style {
-                bg: .Some(color(PANEL)), hover_bg: .Some(color(LINE)), color: .Some(color(BODY)),
-                font: ui.Font.sized(17.0, ui.FACE_MEDIUM), radius: 5.0
+                bg: .Some(color(p.control)),
+                hover_bg: .Some(color(p.hover)),
+                pressed_bg: .Some(color(p.pressed)),
+                color: .Some(color(p.body)),
+                font: ui.Font.sized(17.0, ui.FACE_MEDIUM),
+                radius: 5.0,
             })
-            v.button_box("less", "−", fixed(30.0), fixed(29.0), btn, .Adjust { parallel, up: false })
+            v.button_box("less", "−", fixed(29.0), fixed(29.0), btn, .Adjust { parallel, up: false })
             v.row("n", ui.Box { w: fixed(40.0), align: .Center, justify: .Center }) { mut v =>
-                label(mut v, "value", "$value", 14.0, TEXT, true)
+                label(mut v, "value", "$value", 14.0, p.text, true)
             }
-            v.button_box("more", "+", fixed(30.0), fixed(29.0), btn, .Adjust { parallel, up: true })
+            v.button_box("more", "+", fixed(29.0), fixed(29.0), btn, .Adjust { parallel, up: true })
         }
     }
 }
 
-fn header(s: State, mut v: ui.View<Msg>) {
-    v.row("header", ui.Box { gap: 13.0, h: fixed(44.0), align: .Center }) { mut v =>
-        let tile = surface(mut v, MINT, 10.0, MINT)
+fn header(s: State, mut v: ui.View<Msg>, p: Palette, narrow: bool) {
+    v.row("header", ui.Box { gap: 11.0, h: fixed(44.0), align: .Center }) { mut v =>
+        let tile = surface(mut v, p.logo_bg, 10.0, p.logo_border)
         v.row("logo", ui.Box {
-            w: fixed(39.0), h: fixed(39.0), style: tile, align: .Center, justify: .Center
+            w: fixed(38.0),
+            h: fixed(38.0),
+            style: tile,
+            align: .Center,
+            justify: .Center,
         }) { mut v =>
-            icon(mut v, "mark", .Layers, 26.0, color(0x0b342b))
+            brand_icon(mut v, "mark", 27.0, p)
         }
         let logo = v.style(ui.Style {
-            font: ui.Font.sized(22.0, ui.FACE_BOLD), color: .Some(color(TEXT))
+            font: ui.Font.sized(if narrow { 20.0 } else { 22.0 }, ui.FACE_BOLD),
+            color: .Some(color(p.text)),
         })
-        v.text("title", "NX Batch", logo)
+        v.text("title", APP_NAME, logo)
         spacer(mut v)
-        stepper(mut v, "level", s.lang.text("Compression level", "压缩等级"), s.prefs.level, false)
-        bar(mut v, "divider", fixed(1.0), 23.0, LINE, 0.0)
-        stepper(mut v, "jobs", s.lang.text("Parallel jobs", "并发任务"), s.prefs.parallel, true)
+        stepper(mut v, "level", s.lang.text("Compression level", "压缩等级"), s.prefs.level, false, p)
+        bar(mut v, "divider", fixed(1.0), 23.0, p.line, 0.0)
+        stepper(mut v, "jobs", s.lang.text("Parallel jobs", "并发任务"), s.prefs.parallel, true, p)
+        let gear_st = if s.settings_open {
+            click_style(mut v, p.accent_shade, p.accent_shade, p.accent_shade, p.accent_shade_border, 8.0)
+        } else {
+            click_style(mut v, p.control, p.hover, p.pressed, p.line, 8.0)
+        }
+        let gear_ink = if s.settings_open { p.accent } else { p.body }
+        v.row("settings-btn", ui.Box {
+            w: fixed(33.0),
+            h: fixed(33.0),
+            style: gear_st,
+            align: .Center,
+            justify: .Center,
+        }) { mut v =>
+            v.on_click(.ToggleSettings)
+            icon(mut v, "gear", .Gear, 17.0, color(gear_ink))
+        }
     }
 }
 
-fn category(s: State, mut v: ui.View<Msg>, col: u64, compact: bool) {
-    let name = if col == 0 { "XCI" } else if col == 1 { "NSP" } else { s.lang.text("Tools", "工具") }
-    let desc = if col == 0 { s.lang.text("Cartridge images", "卡带镜像") }
-        else if col == 1 { s.lang.text("Packages", "安装包") }
+fn category(s: State, mut v: ui.View<Msg>, col: u64, compact: bool, p: Palette) {
+    let name = if col == 0u64 { "XCI" }
+        else if col == 1u64 { "NSP" }
+        else { s.lang.text("Tools", "工具") }
+    let desc = if col == 0u64 { s.lang.text("Cartridge images", "卡带镜像") }
+        else if col == 1u64 { s.lang.text("Packages", "安装包") }
         else { s.lang.text("Checks & archives", "校验与归档") }
-    let mark = if col == 0 { Glyph.Card } else if col == 1 { Glyph.Box } else { Glyph.Tools }
-    let accent = tone(col)
-    let panel = surface(mut v, PANEL, 13.0, LINE)
+    let mark = if col == 0u64 { Glyph.Card }
+        else if col == 1u64 { Glyph.Box }
+        else { Glyph.Tools }
+    let col_ink = category_tone(p, col)
+    let panel = surface(mut v, p.panel, 13.0, p.line)
     let row_h = if compact { 29.0f32 } else { 34.0f32 }
     v.col_ix(col, ui.Box { gap: 3.0, style: panel }.with_pad_all(11.0)) { mut v =>
         v.row("head", ui.Box { h: fixed(36.0), gap: 9.0, align: .Center }.with_pad_xy(9.0, 0.0)) { mut v =>
-            icon(mut v, "symbol", mark, 21.0, color(accent))
-            label(mut v, "title", name, 17.0, TEXT, true)
+            icon(mut v, "symbol", mark, 21.0, color(col_ink))
+            label(mut v, "title", name, 17.0, p.text, true)
             spacer(mut v)
-            label(mut v, "desc", desc, 12.0, MUTED, false)
+            label(mut v, "desc", desc, 12.0, p.muted, false)
         }
-        bar(mut v, "line", .Fill, 1.0, LINE, 0.0)
+        bar(mut v, "line", .Fill, 1.0, p.line, 0.0)
         v.rect("inset", ui.Box { h: fixed(1.0) })
-        for index in 0..7 {
-            let i = col * 7 + index
+        for index in 0u64..7u64 {
+            let i = col * 7u64 + index
             let t = s.tools[i]
             let picked = s.selected == i
-            let ink = if picked { accent } else { BODY }
+            let ink = if picked { p.accent } else { p.body }
             let style = if picked {
-                click_style(mut v, shade(col), shade(col), shade(col), 7.0)
-            } else { click_style(mut v, PANEL, HOVER, PANEL, 7.0) }
+                click_style(mut v, p.accent_shade, p.accent_shade, p.accent_shade, p.accent_shade_border, 7.0)
+            } else {
+                click_style(mut v, p.panel, p.hover, p.pressed, p.panel, 7.0)
+            }
             v.row_ix(i, ui.Box {
-                style, gap: 11.0, align: .Center, h: fixed(row_h)
+                style,
+                gap: 11.0,
+                align: .Center,
+                h: fixed(row_h),
             }.with_pad_xy(11.0, 0.0)) { mut v =>
                 v.on_click(.Select { index: i })
-                let tint = if picked { accent } else { MUTED }
+                let tint = if picked { p.accent } else { p.muted }
                 icon(mut v, "symbol", glyph(t.op), 16.0, color(tint))
                 label(mut v, "title", t.title, 14.0, ink, picked)
                 if picked {
                     spacer(mut v)
-                    icon(mut v, "tick", .Check, 17.0, color(accent))
+                    icon(mut v, "tick", .Check, 17.0, color(p.accent))
                 }
             }
         }
     }
 }
 
-fn selection(s: State, mut v: ui.View<Msg>) {
+fn selection(s: State, mut v: ui.View<Msg>, p: Palette) {
     let t = s.tools[s.selected]
     v.row("selection", ui.Box { gap: 11.0, h: fixed(40.0), align: .Center }) { mut v =>
-        label(mut v, "tool", t.title, 14.0, tone(s.selected / 7), true)
-        bar(mut v, "divider", fixed(1.0), 16.0, LINE, 0.0)
+        label(mut v, "tool", t.title, 14.0, p.accent, true)
+        bar(mut v, "divider", fixed(1.0), 16.0, p.line, 0.0)
         let note = hint(t, s.lang)
-        let width = v.width() - 495.0
+        let width = std.num.max(80.0f32, v.width() - 495.0)
         let text = shorten(mut v, note, 13.0, width)
-        label(mut v, "hint", text, 13.0, MUTED, false)
+        label(mut v, "hint", text, 13.0, p.muted, false)
         spacer(mut v)
         if !accepts_dir(t.op) {
-            button(mut v, "files", s.lang.text("Add files", "添加文件"), .Add, false, .Browse)
+            button(mut v, "files", s.lang.text("Add files", "添加文件"), .Add, false, p, .Browse)
         }
-        button(mut v, "folder", s.lang.text("Add folder", "添加文件夹"), .Folder, false, .Directory)
+        button(mut v, "folder", s.lang.text("Add folder", "添加文件夹"), .Folder, false, p, .Directory)
     }
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
-    let bg = surface(mut v, BG, 0.0, BG)
+    let p = palette(s.prefs.theme_mode(), s.prefs.accent_color())
+    let bg = surface(mut v, p.bg, 0.0, p.bg)
     let compact = v.height() < 760.0
     let small = v.width() < 920.0
     let gap = if compact { 10.0f32 } else { 16.0f32 }
     let pad = if small { 16.0f32 } else { 24.0f32 }
     v.stack("desktop", ui.Box { h: .Fill }) { mut v =>
         let id = v.scope_id().child("app").child("header").child("level").child("help")
-        let show = v.is_hovered(id) || s.level_help
+        let show_help = !s.settings_open && (v.is_hovered(id) || s.level_help)
         v.col("app", ui.Box { style: bg, gap, h: .Fill }.with_pad_xy(pad, gap)) { mut v =>
-            header(s, mut v)
+            header(s, mut v, p, small)
             v.row("tools", ui.Box { gap: 14.0 }) { mut v =>
-                for col in 0..3 { category(s, mut v, col, compact) }
+                for col in 0u64..3u64 { category(s, mut v, col, compact, p) }
             }
-            selection(s, mut v)
-            queue_view(s, mut v)
-            footer(s, mut v)
+            selection(s, mut v, p)
+            queue_view(s, mut v, p)
+            footer(s, mut v, p)
         }
-        if show { level_tooltip(mut v, pad, gap, s.lang) }
+        if show_help { level_tooltip(mut v, pad, gap, s.lang, p) }
+        if s.settings_open { settings_popover(s, mut v, pad, gap, p) }
     }
 }
 
-fn level_tooltip(mut v: ui.View<Msg>, pad: f32, gap: f32, lang: Language) {
-    let left = std.num.max(8.0f32, v.width() - pad - 472.0)
+// Lightweight popover anchored right below the header gear button.
+fn settings_popover(s: State, mut v: ui.View<Msg>, pad: f32, gap: f32, p: Palette) {
+    let backdrop = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.row("settings-backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop }) { mut v =>
+        v.on_click(.CloseSettings)
+    }
+
+    let pop_w = 276.0f32
+    let left = std.num.max(8.0f32, v.width() - pad - pop_w)
+    let origin = ui.Insets { top: gap + 46.0, left, right: 0.0, bottom: 0.0 }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: origin })
+    let mode = s.prefs.theme_mode()
+    let active_accent = s.prefs.accent_color()
+    let lang_pref = s.prefs.lang_pref()
+    let group = surface(mut v, p.control, 8.0, p.line)
+
+    v.col("settings-layer", ui.Box { style: layer }) { mut v =>
+        let card = v.style(ui.Style {
+            bg: .Some(color(p.tip_bg)),
+            border: .Some(color(p.tip_border)),
+            border_w: 1.0,
+            shadow_alpha: p.tip_shadow,
+            shadow_blur: 20.0,
+            shadow_dy: 8.0,
+            radius: 11.0,
+            blocks_input: true,
+        })
+        v.col("pop", ui.Box { w: fixed(pop_w), gap: 11.0, style: card }.with_pad_all(14.0)) { mut v =>
+            v.col("sec-theme", ui.Box { gap: 6.0 }) { mut v =>
+                label(mut v, "lbl", s.lang.text("Appearance", "外观模式"), 12.0, p.muted, true)
+                v.row("theme-group", ui.Box {
+                    h: fixed(34.0),
+                    gap: 4.0,
+                    style: group,
+                    align: .Center,
+                }.with_pad_xy(3.0, 0.0)) { mut v =>
+                    mode_chip(
+                        mut v,
+                        "dark",
+                        s.lang.text("Dark", "暗色"),
+                        .Moon,
+                        mode == .Dark,
+                        p,
+                        .SetTheme { mode: .Dark },
+                    )
+                    mode_chip(
+                        mut v,
+                        "light",
+                        s.lang.text("Light", "浅色"),
+                        .Sun,
+                        mode == .Light,
+                        p,
+                        .SetTheme { mode: .Light },
+                    )
+                }
+            }
+            v.col("sec-accent", ui.Box { gap: 6.0 }) { mut v =>
+                label(mut v, "lbl", s.lang.text("Theme color", "主题色"), 12.0, p.muted, true)
+                v.row("accent-group", ui.Box {
+                    h: fixed(34.0),
+                    gap: 4.0,
+                    style: group,
+                    align: .Center,
+                }.with_pad_xy(3.0, 0.0)) { mut v =>
+                    accent_chip(mut v, "red", s.lang.text("Red", "血红"), .Red, active_accent == .Red, p)
+                    accent_chip(mut v, "green", s.lang.text("Green", "绿色"), .Green, active_accent == .Green, p)
+                    accent_chip(mut v, "blue", s.lang.text("Blue", "蓝色"), .Blue, active_accent == .Blue, p)
+                }
+            }
+            v.col("sec-lang", ui.Box { gap: 6.0 }) { mut v =>
+                label(mut v, "lbl", s.lang.text("Language", "界面语言"), 12.0, p.muted, true)
+                v.row("lang-group", ui.Box {
+                    h: fixed(34.0),
+                    gap: 4.0,
+                    style: group,
+                    align: .Center,
+                }.with_pad_xy(3.0, 0.0)) { mut v =>
+                    lang_chip(
+                        mut v,
+                        "system",
+                        s.lang.text("Auto", "系统"),
+                        lang_pref == .System,
+                        p,
+                        .SetLanguage { pref: .System },
+                    )
+                    lang_chip(
+                        mut v,
+                        "en",
+                        "English",
+                        lang_pref == .English,
+                        p,
+                        .SetLanguage { pref: .English },
+                    )
+                    lang_chip(
+                        mut v,
+                        "zh",
+                        "中文",
+                        lang_pref == .Chinese,
+                        p,
+                        .SetLanguage { pref: .Chinese },
+                    )
+                }
+            }
+        }
+    }
+}
+
+fn level_tooltip(mut v: ui.View<Msg>, pad: f32, gap: f32, lang: Language, p: Palette) {
+    let left = std.num.max(8.0f32, v.width() - pad - 512.0)
     let origin = ui.Insets { top: gap + 44.0, left, right: 0.0, bottom: 0.0 }
     let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: origin })
     v.col("help-layer", ui.Box { style: layer }) { mut v =>
         let tip = v.style(ui.Style {
-            bg: .Some(color(0x262e39)), border: .Some(color(0x43515f)), border_w: 1.0,
-            shadow_alpha: 0.35, shadow_blur: 18.0, shadow_dy: 6.0, radius: 10.0,
-            blocks_input: false
+            bg: .Some(color(p.tip_bg)),
+            border: .Some(color(p.tip_border)),
+            border_w: 1.0,
+            shadow_alpha: p.tip_shadow,
+            shadow_blur: 18.0,
+            shadow_dy: 6.0,
+            radius: 10.0,
+            blocks_input: false,
         })
         v.col("tip", ui.Box { w: fixed(296.0), gap: 9.0, style: tip }.with_pad_all(15.0)) { mut v =>
-            label(mut v, "title", lang.text("Compression level   1–19", "压缩等级   1–19"), 14.0, TEXT, true)
+            label(mut v, "title", lang.text("Compression level   1–19", "压缩等级   1–19"), 14.0, p.text, true)
             v.row("speed", ui.Box { align: .Center }) { mut v =>
-                label(mut v, "level", lang.text("Fast  ·  3", "快速  3 级"), 13.0, TEXT, true)
+                label(mut v, "level", lang.text("Fast  ·  3", "快速  3 级"), 13.0, p.text, true)
                 spacer(mut v)
-                label(mut v, "info", lang.text("Less time", "优先缩短压缩时间"), 13.0, BODY, false)
+                label(mut v, "info", lang.text("Less time", "优先缩短压缩时间"), 13.0, p.body, false)
             }
             v.row("ratio", ui.Box { align: .Center }) { mut v =>
-                label(mut v, "level", lang.text("Standard  ·  18 (default)", "标准  18 级（默认）"), 13.0, MINT, true)
+                label(mut v, "level", lang.text("Standard  ·  18 (default)", "标准  18 级（默认）"), 13.0, p.accent, true)
                 spacer(mut v)
-                label(mut v, "info", lang.text("Smaller files", "优先节省空间"), 13.0, BODY, false)
+                label(mut v, "info", lang.text("Smaller files", "优先节省空间"), 13.0, p.body, false)
             }
-            bar(mut v, "line", .Fill, 1.0, 0x414b57, 0.0)
+            bar(mut v, "line", .Fill, 1.0, p.tip_line, 0.0)
             let note = lang.text("Higher levels take longer. Compression only.", "等级越高，压缩通常越慢。解压无需设置。")
-            label(mut v, "note", note, 12.0, BODY, false)
+            label(mut v, "note", note, 12.0, p.body, false)
         }
     }
 }

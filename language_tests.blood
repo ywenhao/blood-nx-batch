@@ -1,0 +1,93 @@
+namespace blood_nx_batch
+
+test "Chinese BCP-47 and POSIX language tags are matched precisely" {
+    let chinese_tags = [
+        "zh",
+        "ZH",
+        "Zh",
+        "zH",
+        "zh-CN",
+        "zh_CN",
+        "zh_CN.UTF-8",
+        "zh-TW",
+        "ZH-Hant-TW",
+        "zh-Hans",
+        "zh-Hans-SG",
+        "zh_HK.UTF-8",
+        "zh_SG@euro",
+        "zh:en",
+        "zh-Hans:en_US",
+        "zh.UTF-8",
+    ]
+    for tag in chinese_tags {
+        assert is_chinese_tag(tag)
+    }
+
+    let english_tags = [
+        "",
+        "z",
+        "zho",
+        "zhx",
+        "zhCN",
+        "zh1",
+        "en",
+        "en_US.UTF-8",
+        "en_CN",
+        "en-Hans",
+        "ja_JP.UTF-8",
+        "ko_KR.UTF-8",
+        "fr_FR.UTF-8",
+        "de_DE",
+        "C",
+        "POSIX",
+        "C.UTF-8",
+        "fr:zh_CN",
+        " zh_CN",
+    ]
+    for tag in english_tags {
+        assert !is_chinese_tag(tag)
+    }
+}
+
+test "Windows primary LANGID classification selects Chinese only for LANG_CHINESE" {
+    // Simplified, Traditional, HK, SG, MO, neutral Hans/Hant all share primary ID 0x04.
+    let zh_ids: [u16; 7] = [0x0804u16, 0x0404u16, 0x0C04u16, 0x1004u16, 0x1404u16, 0x7804u16, 0x7C04u16]
+    for i in 0u64..7u64 {
+        assert is_chinese_lang_id(zh_ids[i])
+    }
+    // English, Japanese, Korean, French, German, neutral/zero.
+    let other_ids: [u16; 7] = [0x0409u16, 0x0809u16, 0x0411u16, 0x0412u16, 0x040Cu16, 0x0407u16, 0x0000u16]
+    for i in 0u64..7u64 {
+        assert !is_chinese_lang_id(other_ids[i])
+    }
+}
+
+test "POSIX locale precedence handles LC_ALL, LC_MESSAGES, LANG, LANGUAGE, and C/POSIX" {
+    let cases: Vec<(Vec<(str, str)>, Language)> = [
+        ([], .English),
+        ([("LANG", "zh_CN.UTF-8")], .Chinese),
+        ([("LANG", "zh_TW.UTF-8")], .Chinese),
+        ([("LANG", "ZH-Hant-HK")], .Chinese),
+        ([("LANG", "ja_JP.UTF-8")], .English),
+        ([("LANG", "en_US.UTF-8")], .English),
+        ([("LANG", "en_CN.UTF-8")], .English),
+        ([("LANG", "zho")], .English),
+        ([("LANG", "zh_HK"), ("LC_MESSAGES", "de_DE.UTF-8")], .English),
+        ([("LC_ALL", "zh_SG"), ("LC_MESSAGES", "en_US.UTF-8")], .Chinese),
+        ([("LANGUAGE", "fr:zh_CN"), ("LANG", "zh_CN.UTF-8")], .English),
+        ([("LANGUAGE", ":::zh-Hans:en"), ("LANG", "en_US.UTF-8")], .Chinese),
+        ([("LANGUAGE", ":::"), ("LANG", "zh_CN.UTF-8")], .Chinese),
+        ([("LC_ALL", "C"), ("LANGUAGE", "zh_CN")], .English),
+        ([("LC_ALL", "POSIX"), ("LANGUAGE", "zh_CN")], .English),
+        ([("LANG", "C"), ("LANGUAGE", "zh_CN")], .English),
+        ([("LANGUAGE", ""), ("LC_MESSAGES", ""), ("LANG", "zh")], .Chinese),
+    ]
+    for (vars, expected) in cases {
+        provide { std.sys.Env.Test } {
+            for (k, v) in vars {
+                std.sys.Env.TestControl.set(k, v)
+            }
+            assert detect_posix_language() == expected
+        }
+    }
+}

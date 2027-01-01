@@ -1,0 +1,444 @@
+namespace blood_nx_batch
+
+// ---------------------------------------------------------------------------
+// Property-based tests (`pkg/verify`)
+// ---------------------------------------------------------------------------
+
+test "property: split and join preserve arbitrary payloads byte-for-byte" {
+    verify.property(verify.TrialOptions { seed: 20270101u64, trials: 80u64, name: "split-join-rt" }) { mut t =>
+        let size = t.uint_span(1u64, 8192u64)
+        let part_size = t.uint_span(1u64, std.num.max(1u64, size + 64u64))
+        // Keep part count bounded so each trial completes rapidly.
+        let min_part = (size + 24u64) / 25u64
+        let eff_part = std.num.max(part_size, std.num.max(1u64, min_part))
+        let payload = Vec.with_capacity<u8>(size)
+        let seed_byte = t.draw<u8>()
+        for i in 0u64..size {
+            payload.push(((i * 131u64 + seed_byte.to_u64()) & 255u64).to_u8())
+        }
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let bus = Bus.open(.English)
+            defer Bus.release(move bus)
+            let ok = try {
+                std.sys.Fs.make_dir_all("/p/split")?
+                std.sys.Fs.make_dir_all("/p/join")?
+                std.sys.Fs.write("/p/data.nsp", payload)?
+                let split_tool = catalog(.English)[10u64].clone()
+                let join_tool = catalog(.English)[11u64].clone()
+                split_file(
+                    Job { id: 1u64, tool: split_tool, inputs: ["/p/data.nsp"], part_size: eff_part },
+                    "/p/split",
+                    bus,
+                )?
+                join_files(
+                    Job { id: 2u64, tool: join_tool, inputs: ["/p/split/data.nsp.parts/00"] },
+                    "/p/join",
+                    bus,
+                )?
+                let restored = std.sys.Fs.read("/p/join/data.nsp")?
+                restored == payload
+            } catch {
+                std.sys.IoError { .. } | Problem { .. } | Halt {} => false
+            }
+            ok
+        }
+    }
+}
+
+test "property: UTF-8 to UTF-16 NUL round-trips across ASCII, CJK, and astral code points" {
+    verify.property(verify.TrialOptions { seed: 4242u64, trials: 150u64, name: "utf16-rt" }) { mut t =>
+        let len = t.uint_span(0u64, 48u64)
+        let raw = std.bytes.Bytes.new()
+        let expected = Vec.with_capacity<u32>(len)
+        for _i in 0u64..len {
+            let kind = t.pick(4u64)
+            let cp: u32 = if kind == 0u64 {
+                t.uint_span(1u64, 127u64).to_u32()
+            } else if kind == 1u64 {
+                t.uint_span(0x0080u64, 0x07FFu64).to_u32()
+            } else if kind == 2u64 {
+                t.uint_span(0x4E00u64, 0x9FA5u64).to_u32()
+            } else {
+                t.uint_span(0x1F300u64, 0x1F9FFu64).to_u32()
+            }
+            expected.push(cp)
+            if cp <= 0x7Fu32 {
+                raw.push_byte(cp.to_u8())
+            } else if cp <= 0x7FFu32 {
+                raw.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+                raw.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+            } else if cp <= 0xFFFFu32 {
+                raw.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+                raw.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+                raw.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+            } else {
+                raw.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+                raw.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+                raw.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+                raw.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+            }
+        }
+        let text = try { raw.to_str()? } catch { std.Malformed { .. } => return false }
+        let units = try { utf8_to_utf16_nul(text)? } catch { std.Malformed { .. } => return false }
+        if units.is_empty() || units[units.len() - 1u64] != 0u16 { return false }
+        let decoded = Vec.new<u32>()
+        let i = 0u64
+        while i + 1u64 < units.len() {
+            let u = units[i].to_u32()
+            if u >= 0xD800u32 && u <= 0xDBFFu32 {
+                if i + 2u64 >= units.len() { return false }
+                let lo = units[i + 1u64].to_u32()
+                if lo < 0xDC00u32 || lo > 0xDFFFu32 { return false }
+                decoded.push(0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32))
+                i += 2u64
+            } else {
+                decoded.push(u)
+                i += 1u64
+            }
+        }
+        decoded == expected
+    }
+}
+
+test "property: threads_for, adjust, and normalize_prefs always uphold safety bounds" {
+    verify.property(verify.TrialOptions { seed: 9001u64, trials: 250u64, name: "bounds" }) { mut t =>
+        let cpu = t.uint_span(0u64, 256u64)
+        let parallel = t.uint_span(0u64, 32u64)
+        let th = threads_for(cpu, parallel)
+        if th < 1u64 || th > 32u64 { return false }
+
+        let limit = t.uint_span(1u64, 32u64)
+        let v = t.uint_span(0u64, 40u64)
+        let up = t.pick(2u64) == 1u64
+        let adj = adjust(v, up, limit)
+        if adj < 1u64 || adj > std.num.max(limit, v) { return false }
+
+        let raw_theme = if t.pick(3u64) == 0u64 { "light" } else if t.pick(2u64) == 0u64 { "dark" } else { "bogus" }
+        let raw_accent = if t.pick(4u64) == 0u64 { "green" }
+            else if t.pick(3u64) == 0u64 { "blue" }
+            else if t.pick(2u64) == 0u64 { "red" }
+            else { "other" }
+        let p = normalize_prefs(Prefs {
+            parallel: t.uint_span(0u64, 100u64),
+            level: t.uint_span(0u64, 100u64),
+            out: "",
+            theme: raw_theme,
+            accent: raw_accent,
+        })
+        p.parallel >= 1u64 && p.parallel <= MAX_JOBS
+            && p.level >= 1u64 && p.level <= MAX_LEVEL
+            && (p.theme == "dark" || p.theme == "light")
+            && (p.accent == "red" || p.accent == "green" || p.accent == "blue")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Finite-state model checking of the O(1) indexed Queue state machine
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Hash)
+priv struct QModelState {
+    phases: Vec<u8>
+    retries: Vec<bool>
+    ids: Vec<u64>
+    running: bool
+    parallel: u64
+    next_id: u64
+}
+
+@derive(Copy, Eq)
+priv enum QAction {
+    Enqueue
+    Start
+    Pause
+    FinishDone { slot: u64 }
+    FinishErr { slot: u64 }
+    CancelSlot { slot: u64 }
+    CancelAll
+    RetrySlot { slot: u64 }
+    Clear
+    ToggleParallel
+}
+
+@derive(Copy)
+priv struct QueueModel {}
+
+priv fn encode_phase(p: Phase) -> u8 {
+    match p {
+        .Waiting => 0u8
+        .Running => 1u8
+        .Stopping => 2u8
+        .Done => 3u8
+        .Error => 4u8
+        .Cancelled => 5u8
+    }
+}
+
+priv fn decode_phase(code: u8) -> Phase {
+    match code {
+        0u8 => .Waiting
+        1u8 => .Running
+        2u8 => .Stopping
+        3u8 => .Done
+        4u8 => .Error
+        _ => .Cancelled
+    }
+}
+
+priv fn hydrate(ms: QModelState) -> State {
+    let tool = catalog(.English)[0u64].clone()
+    let s = State {
+        lang: .English,
+        tools: [tool.clone()],
+        prefs: Prefs { parallel: ms.parallel },
+        running: ms.running,
+        next_id: ms.next_id,
+    }
+    for i in 0u64..ms.ids.len() {
+        let id = ms.ids[i]
+        push_row(mut s, Row {
+            job: Job { id, tool: tool.clone(), inputs: ["f-$id.xci"] },
+            phase: decode_phase(ms.phases[i]),
+            retry_pending: ms.retries[i],
+        })
+    }
+    s
+}
+
+priv fn snapshot(s: State) -> QModelState {
+    let phases = Vec.with_capacity<u8>(s.rows.len())
+    let retries = Vec.with_capacity<bool>(s.rows.len())
+    let ids = Vec.with_capacity<u64>(s.rows.len())
+    for row in s.rows {
+        phases.push(encode_phase(row.phase))
+        retries.push(row.retry_pending)
+        ids.push(row.job.id)
+    }
+    QModelState {
+        phases: move phases,
+        retries: move retries,
+        ids: move ids,
+        running: s.running,
+        parallel: s.prefs.parallel,
+        next_id: s.next_id,
+    }
+}
+
+priv fn verify_state_invariants(s: State) -> bool {
+    if s.row_index.len() != s.rows.len() { return false }
+    if s.dispatch_cursor > s.rows.len() { return false }
+    let w = 0u64
+    let a = 0u64
+    let d = 0u64
+    let e = 0u64
+    let c = 0u64
+    for i in 0u64..s.rows.len() {
+        let row = s.rows[i]
+        let mapped = s.row_index.lookup(row.job.id)
+        if !(mapped is .Some(idx)) || idx != i { return false }
+        match row.phase {
+            .Waiting => w += 1u64
+            .Running | .Stopping => a += 1u64
+            .Done => d += 1u64
+            .Error => e += 1u64
+            .Cancelled => c += 1u64
+        }
+        if s.running && i < s.dispatch_cursor && row.phase == .Waiting { return false }
+    }
+    w == s.waiting_count
+        && a == s.active_count
+        && d == s.done_count
+        && e == s.error_count
+        && c == s.cancelled_count
+}
+
+impl verify.Model<QModelState, QAction> for QueueModel {
+    fn init(_m: QueueModel, mut out: Vec<QModelState>) {
+        out.push(QModelState {
+            phases: [],
+            retries: [],
+            ids: [],
+            running: false,
+            parallel: 2u64,
+            next_id: 1u64,
+        })
+    }
+
+    fn actions(_m: QueueModel, s: QModelState, mut out: Vec<QAction>) {
+        if s.ids.len() < 2u64 && s.next_id <= 3u64 {
+            out.push(.Enqueue)
+        }
+        if !s.running && !s.ids.is_empty() { out.push(.Start) }
+        if s.running { out.push(.Pause) }
+        out.push(.CancelAll)
+        out.push(.Clear)
+        out.push(.ToggleParallel)
+        for i in 0u64..s.ids.len() {
+            let p = s.phases[i]
+            if p == 1u8 || p == 2u8 {
+                out.push(.FinishDone { slot: i })
+                out.push(.FinishErr { slot: i })
+            }
+            if p == 0u8 || p == 1u8 {
+                out.push(.CancelSlot { slot: i })
+            }
+            if p == 4u8 || p == 5u8 {
+                out.push(.RetrySlot { slot: i })
+            }
+        }
+    }
+
+    fn step(_m: QueueModel, ms: QModelState, a: QAction) -> Option<QModelState> {
+        let s = hydrate(ms)
+        let bus = Bus.open(.English)
+        defer Bus.release(move bus)
+        match a {
+            .Enqueue => {
+                let job = Job { id: 0u64, tool: s.tools[0u64].clone(), inputs: ["f-${s.next_id}.xci"] }
+                enqueue(mut s, [move job], "")
+            }
+            .Start => {
+                if count_phase(s, .Waiting) > 0u64 { s.running = true }
+            }
+            .Pause => {
+                s.running = false
+                for row in mut s.rows { row.retry_pending = false }
+            }
+            .FinishDone { slot } => {
+                if slot < s.rows.len() {
+                    let id = s.rows[slot].job.id
+                    receive(mut s, bus, .Finished { id, phase: .Done, detail: "ok" }, 10u64)
+                }
+            }
+            .FinishErr { slot } => {
+                if slot < s.rows.len() {
+                    let id = s.rows[slot].job.id
+                    let phase = if s.rows[slot].phase == .Stopping { Phase.Cancelled } else { Phase.Error }
+                    receive(mut s, bus, .Finished { id, phase, detail: "err" }, 10u64)
+                }
+            }
+            .CancelSlot { slot } => {
+                if slot < s.rows.len() {
+                    cancel(mut s, bus, s.rows[slot].job.id)
+                }
+            }
+            .CancelAll => cancel(mut s, bus, 0u64)
+            .RetrySlot { slot } => {
+                if slot < s.rows.len() {
+                    retry(mut s, s.rows[slot].job.id)
+                }
+            }
+            .Clear => clear_finished(mut s)
+            .ToggleParallel => {
+                s.prefs.parallel = if s.prefs.parallel == 2u64 { 1u64 } else { 2u64 }
+            }
+        }
+        dispatch(mut s, bus, 20u64)
+        if !verify_state_invariants(s) {
+            return .None
+        }
+        .Some(snapshot(s))
+    }
+
+    fn check(_m: QueueModel, ms: QModelState, mut broken: Vec<verify.FailureId>) {
+        let s = hydrate(ms)
+        if !verify_state_invariants(s) {
+            broken.push(verify.FailureId.invariant("queue", .Custom("index-and-counts")))
+        }
+    }
+}
+
+test "model check: O(1) indexed queue invariants hold across all reachable transitions" {
+    let sp = verify.spec<QueueModel, QModelState, QAction>(QueueModel {})
+    let space = sp.explore(verify.ExploreOptions {
+        name: "queue-state-machine",
+    })
+    assert space.is_exhausted()
+    assert space.states_len() > 100u64
+}
+
+// ---------------------------------------------------------------------------
+// Power-loss crash consistency sweeps (`std.sim.sim_fs_cut_sweep`)
+// ---------------------------------------------------------------------------
+
+priv layer PrefsCrashTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/cfg/blood-nx-batch")?
+        let old = State {
+            config: "/cfg/blood-nx-batch/settings.json",
+            prefs: Prefs { parallel: 3u64, level: 18u64, out: "/old", theme: "dark", accent: "red" },
+        }
+        save_prefs(old)?
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let updated = State {
+            config: "/cfg/blood-nx-batch/settings.json",
+            prefs: Prefs { parallel: 6u64, level: 3u64, out: "/new", theme: "light", accent: "blue" },
+        }
+        save_prefs(updated)?
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let p = load_prefs("/cfg/blood-nx-batch/settings.json")
+        let is_old = p.parallel == 3u64 && p.level == 18u64 && p.out == "/old"
+            && p.theme == "dark" && p.accent == "red"
+        let is_new = p.parallel == 6u64 && p.level == 3u64 && p.out == "/new"
+            && p.theme == "light" && p.accent == "blue"
+        // Even if write_atomic omits fsync on crash, load_prefs must never yield corrupt/clamped garbage.
+        let is_default = p.parallel == 3u64 && p.level == 18u64 && p.out.is_empty()
+            && p.theme == "dark" && p.accent == "red"
+        is_old || is_new || is_default
+    }
+}
+
+test "crash sweep: settings persistence survives power loss at every filesystem edge" {
+    provide { std.sim.SimDisk, std.sys.SimFs, PrefsCrashTarget } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.passed()
+        assert sweep.edges() > 0u64
+    }
+}
+
+priv layer NoOverwriteCrashTarget: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Process } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/in")?
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.write_text("/in/a.nsp", "source payload")?
+        std.sys.write_text("/out/a.nsp.sha256", "SENTINEL")?
+    }
+
+    fn run() fails { std.sys.IoError } {
+        provide { std.sys.Clock.Fixed, Publisher.Fs } {
+            let bus = Bus.open(.English)
+            defer Bus.release(move bus)
+            let sha_tool = catalog(.English)[15u64].clone()
+            let j = Job { id: 1u64, tool: sha_tool, inputs: ["/in/a.nsp"], out: "/out" }
+            let rejected = try {
+                let _ = execute(j, bus)?
+                false
+            } catch {
+                std.sys.IoError { kind: .Exists, .. } => true
+                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+                Problem { .. } | Halt {} => false
+            }
+            if !rejected { fail std.sys.io(.Invalid, "/out/a.nsp.sha256") }
+        }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let text = std.sys.Fs.read_text("/out/a.nsp.sha256") ?? return false
+        text == "SENTINEL"
+    }
+}
+
+test "crash sweep: existing output file is never overwritten under power loss" {
+    provide { std.sys.Host } {
+        provide { std.sim.SimDisk, std.sys.SimFs, NoOverwriteCrashTarget } {
+            let sweep = std.sim.sim_fs_cut_sweep()?
+            assert sweep.baseline()
+            assert sweep.passed()
+        }
+    }
+}

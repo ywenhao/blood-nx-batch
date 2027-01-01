@@ -1,8 +1,13 @@
-namespace nxbatch
+namespace blood_nx_batch
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub enum Msg {
-    Tick, Help, HideHelp, Start, Pause, Clear, Browse, Directory, Output, DefaultOutput,
+    Tick, Help, HideHelp, ToggleSettings, CloseSettings,
+    Start, Pause, Clear, Browse, Directory, Output, DefaultOutput,
+    ToggleTheme,
+    SetTheme { mode: ThemeMode }
+    SetAccent { accent: Accent }
+    SetLanguage { pref: LangPref }
     Select { index: u64 }
     Adjust { parallel: bool, up: bool }
     Cancel { id: u64 }
@@ -49,11 +54,14 @@ priv fn pick(folder: bool, many: bool, title: str, lang: Language) -> Vec<str>
     needs { std.sys.Process, ui.desktop.Host } fails { std.sys.IoError } {
     if std.os.target() is .Linux { return linux_pick(folder, many, title, lang)? }
     let opts = ui.desktop.OpenFileOptions {
-        title: .Some(title.clone()), can_choose_files: !folder,
-        can_choose_directories: folder, allows_multiple: many
+        title: .Some(title.clone()),
+        can_choose_files: !folder,
+        can_choose_directories: folder,
+        allows_multiple: many,
     }
     let result = ui.desktop.open_files(opts) ?? fail std.sys.io(
-        .Other { code: 1 }, lang.text("Could not open the file picker.", "无法打开文件选择器")
+        .Other { code: 1 },
+        lang.text("Could not open the file picker.", "无法打开文件选择器"),
     )
     result ?? []
 }
@@ -65,19 +73,22 @@ fn browse(mut s: State, bus: Bus, folder: bool)
     if t.op == .Patch {
         let files = pick(false, false, s.lang.text("Choose an IPS patch", "选择 IPS 补丁"), s.lang)?
         if files.is_empty() { return }
-        if suffix(files[0]) != "ips" {
+        if suffix(files[0u64]) != "ips" {
             s.notice = s.lang.text("Select an .ips patch file first.", "请先选择 .ips 补丁文件")
             return
         }
-        patch = files[0].clone()
+        patch = files[0u64].clone()
     }
     let paths = pick(folder || accepts_dir(t.op), true, t.title, s.lang)?
     if paths.is_empty() { return }
     let batch = Import {
         epoch: bus.scan_epoch.load(.Acquire),
-        tool: t.clone(), paths: move paths, patch: move patch, out: s.prefs.out.clone()
+        tool: t.clone(),
+        paths: move paths,
+        patch: move patch,
+        out: s.prefs.out.clone(),
     }
-    s.scanning += 1
+    s.scanning += 1u64
     let _ = bus.requests.send(.Scan { batch: move batch })
 }
 
@@ -91,15 +102,21 @@ fn reveal(path: str) needs { ui.desktop.Host, std.sys.Process } fails { std.sys.
     }
 }
 
-fn adjust(value: u64, up: bool, limit: u64) -> u64 {
-    if up { std.num.min(value + 1, limit) } else { std.num.max(1u64, value - 1) }
+pub fn adjust(value: u64, up: bool, limit: u64) -> u64 {
+    if up {
+        std.num.min(value + 1u64, limit)
+    } else if value <= 1u64 {
+        1u64
+    } else {
+        value - 1u64
+    }
 }
 
 fn action(mut s: State, move msg: Msg, bus: Bus)
     needs { std.sys.Process, std.sys.Fs, ui.desktop.Host } fails { std.sys.IoError } {
     match move msg {
         .Start => {
-            if s.scanning == 0 && count_phase(s, .Waiting) == 0 {
+            if s.scanning == 0u64 && count_phase(s, .Waiting) == 0u64 {
                 s.notice = s.lang.text("Add files before starting the batch.", "请先添加待处理的文件")
                 return
             }
@@ -112,47 +129,95 @@ fn action(mut s: State, move msg: Msg, bus: Bus)
             s.notice = s.lang.text("Queue paused. Running jobs will continue.", "暂停派发，已启动的任务会继续")
         }
         .Tick => s.ticking = false
-        .Help => s.level_help = true
+        .Help => {
+            s.level_help = true
+            s.settings_open = false
+        }
         .HideHelp => s.level_help = false
-        .Select { index } => { s.selected = index; s.notice = "" }
+        .ToggleSettings => {
+            s.settings_open = !s.settings_open
+            if s.settings_open { s.level_help = false }
+        }
+        .CloseSettings => s.settings_open = false
+        .ToggleTheme => {
+            s.prefs.theme = s.prefs.theme_mode().toggle().key()
+            save_prefs(s)?
+        }
+        .SetTheme { mode } => {
+            if s.prefs.theme_mode() != mode {
+                s.prefs.theme = mode.key()
+                save_prefs(s)?
+            }
+        }
+        .SetAccent { accent } => {
+            if s.prefs.accent_color() != accent {
+                s.prefs.accent = accent.key()
+                save_prefs(s)?
+            }
+        }
+        .SetLanguage { pref } => {
+            if s.prefs.lang_pref() != pref {
+                s.prefs.lang = pref.key()
+                let next_lang = pref.resolve(s.system_lang)
+                if s.lang != next_lang {
+                    s.lang = next_lang
+                    s.tools = catalog(next_lang)
+                    bus.set_language(next_lang)
+                    for row in mut s.rows {
+                        for t in s.tools {
+                            if t.key == row.job.tool.key {
+                                row.job.tool.title = t.title.clone()
+                                break
+                            }
+                        }
+                    }
+                    s.notice = ""
+                }
+                save_prefs(s)?
+            }
+        }
+        .Select { index } => {
+            if index < s.tools.len() {
+                s.selected = index
+                s.notice = ""
+            }
+        }
         .Browse => browse(mut s, bus, false)?
         .Directory => browse(mut s, bus, true)?
         .Output => {
             let paths = pick(true, false, s.lang.text("Choose an output folder", "选择输出目录"), s.lang)?
             if !paths.is_empty() {
-                s.prefs.out = paths[0].clone()
+                s.prefs.out = paths[0u64].clone()
                 save_prefs(s)?
             }
         }
-        .DefaultOutput => { s.prefs.out = ""; save_prefs(s)? }
+        .DefaultOutput => {
+            s.prefs.out = ""
+            save_prefs(s)?
+        }
         .Adjust { parallel, up } => {
             if parallel { s.prefs.parallel = adjust(s.prefs.parallel, up, MAX_JOBS) }
             else { s.prefs.level = adjust(s.prefs.level, up, MAX_LEVEL) }
             save_prefs(s)?
         }
-        .Clear => {
-            s.rows.retain { row => row.phase == .Waiting || active(row.phase) }
-            s.page = 0
-            s.focus = 0
-            s.notice = ""
-        }
+        .Clear => clear_finished(mut s)
         .Cancel { id } => cancel(mut s, bus, id)
         .Retry { id } => retry(mut s, id)
         .Show { id } => s.focus = if s.focus == id { 0u64 } else { id }
         .Reveal { id } => {
-            for row in s.rows {
-                if row.job.id == id {
-                    let file = if row.phase == .Done && row.job.tool.op != .Check {
-                        row.result.clone()
-                    } else { row.job.inputs[0].clone() }
-                    reveal(file)?
-                    break
+            if find_row_index(s, id) is .Some(idx) {
+                let row = s.rows[idx]
+                let file = if row.phase == .Done && row.job.tool.op != .Check {
+                    row.result.clone()
+                } else {
+                    row.job.inputs[0u64].clone()
                 }
+                reveal(file)?
             }
         }
         .Page { next } => {
-            if next && (s.page + 1) * PAGE_SIZE < s.rows.len() { s.page += 1 }
-            else if !next && s.page > 0 { s.page -= 1 }
+            if next && (s.page + 1u64) * PAGE_SIZE < s.rows.len() { s.page += 1u64 }
+            else if !next && s.page > 0u64 { s.page -= 1u64 }
         }
     }
 }
@@ -161,6 +226,9 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, bus: Bus)
     needs { std.sys.Clock, std.sys.Process, std.sys.Fs, ui.desktop.Host } {
     if msg is .Help { cmds.after(std.time.seconds(4), Msg.HideHelp) }
     else if !(msg is .Tick) { s.level_help = false }
+    if !(msg is .Tick | .ToggleSettings | .CloseSettings | .ToggleTheme | .SetTheme { .. } | .SetAccent { .. } | .SetLanguage { .. }) {
+        s.settings_open = false
+    }
     try {
         action(mut s, move msg, bus)?
     } catch {
@@ -169,7 +237,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, bus: Bus)
     let now = std.sys.Clock.now()
     while bus.events.try_recv() is .Ok(e) { receive(mut s, bus, move e, now) }
     dispatch(mut s, bus, now)
-    if (s.running || s.scanning > 0 || count_active(s) > 0) && !s.ticking {
+    if (s.running || s.scanning > 0u64 || count_active(s) > 0u64) && !s.ticking {
         s.ticking = true
         cmds.after(std.time.millis(100), Msg.Tick)
     }

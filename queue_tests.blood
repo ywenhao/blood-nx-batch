@@ -1,4 +1,4 @@
-namespace nxbatch
+namespace blood_nx_batch
 
 fn sample(id: u64, name: str) -> Job {
     Job { id, tool: catalog(.English)[0].clone(), inputs: [name.clone()] }

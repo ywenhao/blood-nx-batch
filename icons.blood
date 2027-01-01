@@ -1,116 +1,283 @@
-namespace nxbatch
+namespace blood_nx_batch
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub enum Glyph {
     Layers, Card, Box, Tools, Check, Folder, Add, Tray, Play, Pause, Close,
-    Compress, Restore, Convert, Split, Join, File, Shield, Hash, Edit, Next
+    Compress, Restore, Convert, Split, Join, File, Shield, Hash, Edit, Next,
+    Sun, Moon, Gear
 }
 
-fn point(x: f32, y: f32) -> ui.canvas.Pt {
+fn pt(x: f32, y: f32) -> ui.canvas.Pt {
     ui.canvas.Pt { x, y }
 }
 
-// All icons use a 24-point coordinate system.
-fn path(mut c: ui.canvas.Ctx, ink: ui.Color, coordinates: Vec<f32>) {
+fn stroke(c: ui.canvas.Ctx, ink: ui.Color) -> ui.canvas.StrokeStyle {
     let k = c.bounds.w / 24.0
-    let st = ui.canvas.StrokeStyle { ink, width: std.num.max(1.35f32, 1.7 * k) }
+    ui.canvas.StrokeStyle { ink, width: std.num.max(1.35f32, 1.7 * k) }
+}
+
+fn seg(mut c: ui.canvas.Ctx, k: f32, st: ui.canvas.StrokeStyle, x0: f32, y0: f32, x1: f32, y1: f32) {
+    c.line(pt(x0 * k, y0 * k), pt(x1 * k, y1 * k), st)
+}
+
+fn paint_poly(mut c: ui.canvas.Ctx, ink: ui.Color, coords: [f32]) {
+    let k = c.bounds.w / 24.0
+    let st = stroke(c, ink)
     let i = 2u64
-    while i + 1 < coordinates.len() {
-        let a = point(coordinates[i - 2] * k, coordinates[i - 1] * k)
-        let b = point(coordinates[i] * k, coordinates[i + 1] * k)
-        c.line(a, b, st)
-        i += 2
+    while i + 1u64 < coords.len {
+        seg(mut c, k, st, coords[i - 2u64], coords[i - 1u64], coords[i], coords[i + 1u64])
+        i += 2u64
     }
 }
 
-fn paint(mut c: ui.canvas.Ctx, icon: Glyph, ink: ui.Color) {
-    match icon {
+// Blood-aligned brand mark: crisp crimson teardrop silhouette with a subtle
+// specular highlight and two stacked batch chevrons carved in the lower belly.
+pub fn paint_brand_mark(
+    mut c: ui.canvas.Ctx,
+    drop_ink: ui.Color,
+    highlight_ink: ui.Color,
+    mark_ink: ui.Color,
+) {
+    let k = c.bounds.w / 24.0
+    let cx = 12.0f32 * k
+    let cy = 14.3f32 * k
+    let r = 7.45f32 * k
+    let tip = pt(12.0f32 * k, 1.55f32 * k)
+
+    // Tangent angle where lines from tip meet the circular drop base smoothly.
+    // sin(alpha) = r / (cy - tip.y) ~= 7.45 / 12.75 ~= 0.5843 => alpha ~= 0.624 rad.
+    // Screen coordinates have +y downward, so angle 0 is right (+x), +pi/2 is bottom (+y),
+    // and -alpha / (pi + alpha) sit on the upper flanks where the cone meets the belly.
+    let alpha = 0.624f32
+    let pi = 3.14159265f32
+    let right_tan_ang = -alpha
+    let left_tan_ang = pi + alpha
+    let steps = 28u64
+
+    let right_tan = pt(cx + r * std.f32.cos(right_tan_ang), cy + r * std.f32.sin(right_tan_ang))
+    let left_tan = pt(cx + r * std.f32.cos(left_tan_ang), cy + r * std.f32.sin(left_tan_ang))
+
+    // Upper teardrop cone from tip to the tangent chord.
+    c.tri_solid(tip, right_tan, left_tan, drop_ink, 0u32)
+
+    // Smooth circular lower belly filled as a triangle fan from center.
+    let center = pt(cx, cy)
+    let prev = right_tan
+    let span = left_tan_ang - right_tan_ang
+    for i in 1u64..=steps {
+        let t = i.to_f32() / steps.to_f32()
+        let ang = right_tan_ang + span * t
+        let curr = pt(cx + r * std.f32.cos(ang), cy + r * std.f32.sin(ang))
+        c.tri_solid(center, prev, curr, drop_ink, 0u32)
+        prev = curr
+    }
+
+    // Fill the small interior triangle between center and tangent chord.
+    c.tri_solid(center, left_tan, right_tan, drop_ink, 0u32)
+
+    // Subtle glossy rim highlight along the upper-left curve of the drop.
+    let hl_style = ui.canvas.StrokeStyle {
+        ink: highlight_ink.with_alpha(0.55),
+        width: std.num.max(1.1f32, 1.35 * k),
+    }
+    c.quad_bezier(
+        pt(7.8f32 * k, 13.6f32 * k),
+        pt(8.2f32 * k, 9.0f32 * k),
+        pt(11.1f32 * k, 5.1f32 * k),
+        hl_style,
+    )
+
+    // Two crisp stacked batch chevrons inside the drop belly.
+    let chevron = ui.canvas.StrokeStyle {
+        ink: mark_ink,
+        width: std.num.max(1.45f32, 1.85 * k),
+    }
+    seg(mut c, k, chevron, 8.2, 14.1, 12.0, 11.7)
+    seg(mut c, k, chevron, 12.0, 11.7, 15.8, 14.1)
+    seg(mut c, k, chevron, 8.2, 17.8, 12.0, 15.4)
+    seg(mut c, k, chevron, 12.0, 15.4, 15.8, 17.8)
+}
+
+pub fn brand_icon(mut v: ui.View<Msg>, key: str, size: f32, p: Palette) {
+    let drop_ink = color(p.logo_drop)
+    let highlight_ink = color(p.logo_highlight)
+    let mark_ink = color(p.logo_mark)
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        paint_brand_mark(mut c, drop_ink, highlight_ink, mark_ink)
+    }
+}
+
+fn paint(mut c: ui.canvas.Ctx, glyph: Glyph, ink: ui.Color) {
+    let k = c.bounds.w / 24.0
+    let st = stroke(c, ink)
+    match glyph {
         .Layers => {
-            path(mut c, ink, [2.0, 7.0, 12.0, 2.0, 22.0, 7.0, 12.0, 12.0, 2.0, 7.0])
-            path(mut c, ink, [2.0, 12.0, 12.0, 17.0, 22.0, 12.0])
-            path(mut c, ink, [2.0, 17.0, 12.0, 22.0, 22.0, 17.0])
+            let top: [f32; 10] = [2.0, 7.0, 12.0, 2.0, 22.0, 7.0, 12.0, 12.0, 2.0, 7.0]
+            let mid: [f32; 6] = [2.0, 12.0, 12.0, 17.0, 22.0, 12.0]
+            let bot: [f32; 6] = [2.0, 17.0, 12.0, 22.0, 22.0, 17.0]
+            paint_poly(mut c, ink, top)
+            paint_poly(mut c, ink, mid)
+            paint_poly(mut c, ink, bot)
         }
         .Card => {
-            path(mut c, ink, [5.0, 3.0, 16.0, 3.0, 20.0, 7.0, 20.0, 21.0, 5.0, 21.0, 5.0, 3.0])
-            path(mut c, ink, [8.0, 12.0, 17.0, 12.0])
-            for i in 0..3 {
-                let x = 9.0f32 + i.to_f32() * 3.0
-                path(mut c, ink, [x, 15.0, x, 18.0])
-            }
+            let body: [f32; 12] = [5.0, 3.0, 16.0, 3.0, 20.0, 7.0, 20.0, 21.0, 5.0, 21.0, 5.0, 3.0]
+            paint_poly(mut c, ink, body)
+            seg(mut c, k, st, 8.0, 12.0, 17.0, 12.0)
+            seg(mut c, k, st, 9.0, 15.0, 9.0, 18.0)
+            seg(mut c, k, st, 12.0, 15.0, 12.0, 18.0)
+            seg(mut c, k, st, 15.0, 15.0, 15.0, 18.0)
         }
         .Box => {
-            path(mut c, ink, [3.0, 7.0, 12.0, 2.0, 21.0, 7.0, 21.0, 17.0, 12.0, 22.0, 3.0, 17.0, 3.0, 7.0, 12.0, 12.0, 21.0, 7.0])
-            path(mut c, ink, [12.0, 12.0, 12.0, 22.0])
-            path(mut c, ink, [8.0, 4.5, 17.0, 9.5])
+            let cube: [f32; 18] = [
+                3.0, 7.0, 12.0, 2.0, 21.0, 7.0, 21.0, 17.0, 12.0, 22.0,
+                3.0, 17.0, 3.0, 7.0, 12.0, 12.0, 21.0, 7.0,
+            ]
+            paint_poly(mut c, ink, cube)
+            seg(mut c, k, st, 12.0, 12.0, 12.0, 22.0)
+            seg(mut c, k, st, 8.0, 4.5, 17.0, 9.5)
         }
         .Tools => {
-            path(mut c, ink, [3.0, 3.0, 10.0, 3.0, 10.0, 10.0, 3.0, 10.0, 3.0, 3.0])
-            path(mut c, ink, [3.0, 14.0, 10.0, 14.0, 10.0, 21.0, 3.0, 21.0, 3.0, 14.0])
-            path(mut c, ink, [14.0, 14.0, 21.0, 14.0, 21.0, 21.0, 14.0, 21.0, 14.0, 14.0])
-            path(mut c, ink, [14.0, 6.5, 21.0, 6.5])
-            path(mut c, ink, [17.5, 3.0, 17.5, 10.0])
+            let q1: [f32; 10] = [3.0, 3.0, 10.0, 3.0, 10.0, 10.0, 3.0, 10.0, 3.0, 3.0]
+            let q2: [f32; 10] = [3.0, 14.0, 10.0, 14.0, 10.0, 21.0, 3.0, 21.0, 3.0, 14.0]
+            let q3: [f32; 10] = [14.0, 14.0, 21.0, 14.0, 21.0, 21.0, 14.0, 21.0, 14.0, 14.0]
+            paint_poly(mut c, ink, q1)
+            paint_poly(mut c, ink, q2)
+            paint_poly(mut c, ink, q3)
+            seg(mut c, k, st, 14.0, 6.5, 21.0, 6.5)
+            seg(mut c, k, st, 17.5, 3.0, 17.5, 10.0)
         }
-        .Check => path(mut c, ink, [4.0, 12.0, 10.0, 18.0, 21.0, 6.0])
-        .Next => path(mut c, ink, [9.0, 5.0, 16.0, 12.0, 9.0, 19.0])
-        .Folder => path(mut c, ink, [2.0, 5.0, 9.0, 5.0, 12.0, 8.0, 22.0, 8.0, 22.0, 20.0, 2.0, 20.0, 2.0, 5.0])
+        .Check => {
+            let p: [f32; 6] = [4.0, 12.0, 10.0, 18.0, 21.0, 6.0]
+            paint_poly(mut c, ink, p)
+        }
+        .Next => {
+            let p: [f32; 6] = [9.0, 5.0, 16.0, 12.0, 9.0, 19.0]
+            paint_poly(mut c, ink, p)
+        }
+        .Folder => {
+            let p: [f32; 14] = [2.0, 5.0, 9.0, 5.0, 12.0, 8.0, 22.0, 8.0, 22.0, 20.0, 2.0, 20.0, 2.0, 5.0]
+            paint_poly(mut c, ink, p)
+        }
         .Add => {
-            path(mut c, ink, [12.0, 3.0, 12.0, 21.0])
-            path(mut c, ink, [3.0, 12.0, 21.0, 12.0])
+            seg(mut c, k, st, 12.0, 3.0, 12.0, 21.0)
+            seg(mut c, k, st, 3.0, 12.0, 21.0, 12.0)
         }
         .Tray => {
-            path(mut c, ink, [7.0, 6.0, 5.0, 6.0, 2.0, 14.0, 2.0, 20.0, 22.0, 20.0, 22.0, 14.0, 19.0, 6.0, 17.0, 6.0])
-            path(mut c, ink, [2.0, 14.0, 8.0, 14.0, 10.0, 16.0, 14.0, 16.0, 16.0, 14.0, 22.0, 14.0])
-            path(mut c, ink, [12.0, 1.0, 12.0, 11.0])
-            path(mut c, ink, [8.0, 7.0, 12.0, 11.0, 16.0, 7.0])
+            let outer: [f32; 16] = [
+                7.0, 6.0, 5.0, 6.0, 2.0, 14.0, 2.0, 20.0,
+                22.0, 20.0, 22.0, 14.0, 19.0, 6.0, 17.0, 6.0,
+            ]
+            let shelf: [f32; 12] = [2.0, 14.0, 8.0, 14.0, 10.0, 16.0, 14.0, 16.0, 16.0, 14.0, 22.0, 14.0]
+            let head: [f32; 6] = [8.0, 7.0, 12.0, 11.0, 16.0, 7.0]
+            paint_poly(mut c, ink, outer)
+            paint_poly(mut c, ink, shelf)
+            seg(mut c, k, st, 12.0, 1.0, 12.0, 11.0)
+            paint_poly(mut c, ink, head)
         }
         .Play => {
-            let k = c.bounds.w / 24.0
-            c.tri_solid(point(5.0*k, 3.0*k), point(21.0*k, 12.0*k), point(5.0*k, 21.0*k), ink, 0)
+            c.tri_solid(pt(5.0 * k, 3.0 * k), pt(21.0 * k, 12.0 * k), pt(5.0 * k, 21.0 * k), ink, 0u32)
         }
         .Pause => {
-            path(mut c, ink, [8.0, 4.0, 8.0, 20.0])
-            path(mut c, ink, [16.0, 4.0, 16.0, 20.0])
+            seg(mut c, k, st, 8.0, 4.0, 8.0, 20.0)
+            seg(mut c, k, st, 16.0, 4.0, 16.0, 20.0)
         }
         .Close => {
-            path(mut c, ink, [5.0, 5.0, 19.0, 19.0])
-            path(mut c, ink, [19.0, 5.0, 5.0, 19.0])
+            seg(mut c, k, st, 5.0, 5.0, 19.0, 19.0)
+            seg(mut c, k, st, 19.0, 5.0, 5.0, 19.0)
         }
         .Compress => {
-            path(mut c, ink, [5.0, 3.0, 12.0, 10.0, 19.0, 3.0])
-            path(mut c, ink, [5.0, 21.0, 12.0, 14.0, 19.0, 21.0])
+            let a: [f32; 6] = [5.0, 3.0, 12.0, 10.0, 19.0, 3.0]
+            let b: [f32; 6] = [5.0, 21.0, 12.0, 14.0, 19.0, 21.0]
+            paint_poly(mut c, ink, a)
+            paint_poly(mut c, ink, b)
         }
         .Restore => {
-            path(mut c, ink, [5.0, 10.0, 12.0, 3.0, 19.0, 10.0])
-            path(mut c, ink, [5.0, 14.0, 12.0, 21.0, 19.0, 14.0])
+            let a: [f32; 6] = [5.0, 10.0, 12.0, 3.0, 19.0, 10.0]
+            let b: [f32; 6] = [5.0, 14.0, 12.0, 21.0, 19.0, 14.0]
+            paint_poly(mut c, ink, a)
+            paint_poly(mut c, ink, b)
         }
         .Convert => {
-            path(mut c, ink, [2.0, 8.0, 21.0, 8.0, 16.0, 3.0])
-            path(mut c, ink, [22.0, 16.0, 3.0, 16.0, 8.0, 21.0])
+            let a: [f32; 6] = [2.0, 8.0, 21.0, 8.0, 16.0, 3.0]
+            let b: [f32; 6] = [22.0, 16.0, 3.0, 16.0, 8.0, 21.0]
+            paint_poly(mut c, ink, a)
+            paint_poly(mut c, ink, b)
         }
         .Split => {
-            path(mut c, ink, [3.0, 12.0, 8.0, 12.0, 15.0, 5.0, 21.0, 5.0])
-            path(mut c, ink, [8.0, 12.0, 15.0, 19.0, 21.0, 19.0])
+            let a: [f32; 8] = [3.0, 12.0, 8.0, 12.0, 15.0, 5.0, 21.0, 5.0]
+            let b: [f32; 6] = [8.0, 12.0, 15.0, 19.0, 21.0, 19.0]
+            paint_poly(mut c, ink, a)
+            paint_poly(mut c, ink, b)
         }
         .Join => {
-            path(mut c, ink, [3.0, 5.0, 8.0, 5.0, 15.0, 12.0, 22.0, 12.0])
-            path(mut c, ink, [3.0, 19.0, 8.0, 19.0, 15.0, 12.0])
+            let a: [f32; 8] = [3.0, 5.0, 8.0, 5.0, 15.0, 12.0, 22.0, 12.0]
+            let b: [f32; 6] = [3.0, 19.0, 8.0, 19.0, 15.0, 12.0]
+            paint_poly(mut c, ink, a)
+            paint_poly(mut c, ink, b)
         }
         .File => {
-            path(mut c, ink, [5.0, 2.0, 14.0, 2.0, 20.0, 8.0, 20.0, 22.0, 5.0, 22.0, 5.0, 2.0])
-            path(mut c, ink, [14.0, 2.0, 14.0, 8.0, 20.0, 8.0])
-            path(mut c, ink, [8.0, 15.0, 17.0, 15.0])
+            let a: [f32; 12] = [5.0, 2.0, 14.0, 2.0, 20.0, 8.0, 20.0, 22.0, 5.0, 22.0, 5.0, 2.0]
+            let b: [f32; 6] = [14.0, 2.0, 14.0, 8.0, 20.0, 8.0]
+            paint_poly(mut c, ink, a)
+            paint_poly(mut c, ink, b)
+            seg(mut c, k, st, 8.0, 15.0, 17.0, 15.0)
         }
         .Shield => {
-            path(mut c, ink, [12.0, 2.0, 21.0, 6.0, 20.0, 15.0, 17.0, 19.0, 12.0, 22.0, 7.0, 19.0, 4.0, 15.0, 3.0, 6.0, 12.0, 2.0])
-            path(mut c, ink, [8.0, 11.0, 11.0, 14.0, 16.0, 9.0])
+            let a: [f32; 18] = [
+                12.0, 2.0, 21.0, 6.0, 20.0, 15.0, 17.0, 19.0, 12.0, 22.0,
+                7.0, 19.0, 4.0, 15.0, 3.0, 6.0, 12.0, 2.0,
+            ]
+            let b: [f32; 6] = [8.0, 11.0, 11.0, 14.0, 16.0, 9.0]
+            paint_poly(mut c, ink, a)
+            paint_poly(mut c, ink, b)
         }
         .Hash => {
-            path(mut c, ink, [9.0, 2.0, 6.0, 22.0])
-            path(mut c, ink, [18.0, 2.0, 15.0, 22.0])
-            path(mut c, ink, [3.0, 8.0, 22.0, 8.0])
-            path(mut c, ink, [2.0, 16.0, 21.0, 16.0])
+            seg(mut c, k, st, 9.0, 2.0, 6.0, 22.0)
+            seg(mut c, k, st, 18.0, 2.0, 15.0, 22.0)
+            seg(mut c, k, st, 3.0, 8.0, 22.0, 8.0)
+            seg(mut c, k, st, 2.0, 16.0, 21.0, 16.0)
         }
-        .Edit => path(mut c, ink, [4.0, 15.0, 17.0, 2.0, 22.0, 7.0, 9.0, 20.0, 3.0, 21.0, 4.0, 15.0, 9.0, 20.0])
+        .Edit => {
+            let a: [f32; 14] = [4.0, 15.0, 17.0, 2.0, 22.0, 7.0, 9.0, 20.0, 3.0, 21.0, 4.0, 15.0, 9.0, 20.0]
+            paint_poly(mut c, ink, a)
+        }
+        .Sun => {
+            c.arc(pt(12.0 * k, 12.0 * k), 4.8 * k, 0.0, 6.2831853, st)
+            seg(mut c, k, st, 12.0, 1.8, 12.0, 4.4)
+            seg(mut c, k, st, 12.0, 19.6, 12.0, 22.2)
+            seg(mut c, k, st, 1.8, 12.0, 4.4, 12.0)
+            seg(mut c, k, st, 19.6, 12.0, 22.2, 12.0)
+            seg(mut c, k, st, 4.8, 4.8, 6.6, 6.6)
+            seg(mut c, k, st, 17.4, 17.4, 19.2, 19.2)
+            seg(mut c, k, st, 19.2, 4.8, 17.4, 6.6)
+            seg(mut c, k, st, 6.6, 17.4, 4.8, 19.2)
+        }
+        .Moon => {
+            let cx = 12.2f32 * k
+            let cy = 12.2f32 * k
+            let rad = 7.6f32 * k
+            let a0 = 0.55f32
+            let a1 = 4.95f32
+            c.arc(pt(cx, cy), rad, a0, a1, st)
+            let p0 = pt(cx + rad * std.f32.cos(a0), cy + rad * std.f32.sin(a0))
+            let p1 = pt(cx + rad * std.f32.cos(a1), cy + rad * std.f32.sin(a1))
+            c.quad_bezier(p1, pt(10.6f32 * k, 13.0f32 * k), p0, st)
+        }
+        .Gear => {
+            let center = pt(12.0 * k, 12.0 * k)
+            c.arc(center, 3.1 * k, 0.0, 6.2831853, st)
+            c.arc(center, 6.6 * k, 0.0, 6.2831853, st)
+            // 8 symmetric radial gear teeth around the outer ring.
+            let tooth = ui.canvas.StrokeStyle { ink, width: std.num.max(1.7f32, 2.2 * k) }
+            seg(mut c, k, tooth, 12.0, 2.6, 12.0, 4.9)
+            seg(mut c, k, tooth, 12.0, 19.1, 12.0, 21.4)
+            seg(mut c, k, tooth, 2.6, 12.0, 4.9, 12.0)
+            seg(mut c, k, tooth, 19.1, 12.0, 21.4, 12.0)
+            seg(mut c, k, tooth, 5.4, 5.4, 7.0, 7.0)
+            seg(mut c, k, tooth, 17.0, 17.0, 18.6, 18.6)
+            seg(mut c, k, tooth, 18.6, 5.4, 17.0, 7.0)
+            seg(mut c, k, tooth, 7.0, 17.0, 5.4, 18.6)
+        }
     }
 }
 

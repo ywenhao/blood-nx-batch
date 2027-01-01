@@ -1,0 +1,84 @@
+namespace blood_nx_batch
+
+pub fn bench_queue_1000(mut b: std.perf.Bencher) -> u64 {
+    let tool = catalog(.English)[0u64].clone()
+    let acc = 0u64
+    while b.step() {
+        let bus = Bus.open(.English)
+        let s = State { lang: .English, tools: [tool.clone()], cpu: 16u64 }
+        let jobs = Vec.with_capacity<Job>(1000u64)
+        for i in 0u64..1000u64 {
+            jobs.push(Job { id: 0u64, tool: tool.clone(), inputs: ["title-$i.xci"] })
+        }
+        enqueue(mut s, move jobs, "")
+        s.running = true
+        dispatch(mut s, bus, 100u64)
+        let id = 1u64
+        while id <= 1000u64 {
+            receive(mut s, bus, .Progress { id, percent: 50u64, bytes: 1048576u64, stage: "Compressing" }, 200u64)
+            receive(mut s, bus, .Finished { id, phase: .Done, detail: "ok" }, 300u64)
+            dispatch(mut s, bus, 300u64)
+            id += 1u64
+        }
+        acc = acc.wrapping_add(s.done_count)
+        Bus.release(move bus)
+    }
+    acc
+}
+
+pub fn bench_locale_match(mut b: std.perf.Bencher) -> u64 {
+    let tags = [
+        "zh_CN.UTF-8",
+        "ZH-Hant-TW",
+        "en_US.UTF-8",
+        "ja_JP.UTF-8",
+        "zho",
+        "zh-Hans:en",
+        "fr_FR.UTF-8",
+        "zh",
+    ]
+    let acc = 0u64
+    while b.step() {
+        for tag in tags {
+            if is_chinese_tag(tag) { acc = acc.wrapping_add(1u64) }
+        }
+    }
+    acc
+}
+
+pub fn bench_utf8_to_utf16(mut b: std.perf.Bencher) -> u64 {
+    let sample_path = "C:\\Games\\Nintendo Switch\\中文游戏标题\\Sample 🚀 Archive.xci"
+    let acc = 0u64
+    while b.step() {
+        let units = utf8_to_utf16_nul(sample_path) ?? []
+        acc = acc.wrapping_add(units.len())
+    }
+    acc
+}
+
+pub fn bench_palette_wcag(mut b: std.perf.Bencher) -> u64 {
+    let acc = 0u64
+    while b.step() {
+        let p = palette(.Dark, .Red)
+        let ratio = contrast_ratio(p.text, p.panel)
+        acc = acc.wrapping_add(ratio.to_u64())
+    }
+    acc
+}
+
+pub fn bench_safe_entry_name(mut b: std.perf.Bencher) -> u64 {
+    let names = [
+        "0100000000000800.nca",
+        "../escape.nca",
+        "normal_file_01.cnmt.nca",
+        "bad\\path",
+        "trailing.",
+    ]
+    let acc = 0u64
+    while b.step() {
+        for name in names {
+            if safe_entry_name(name) { acc = acc.wrapping_add(1u64) }
+        }
+    }
+    acc
+}

@@ -1,20 +1,13 @@
-namespace nxbatch
+namespace blood_nx_batch
 
-shareable extern service Commit {
-    fn publish(@ptr from: [u8], @ptr to: [u8]) -> i32 = "nx_publish"
-}
-
-fn publish(src: str, target: str) needs { Commit } fails { std.sys.IoError } {
-    if src.contains("\0") || target.contains("\0") { fail std.sys.io(.Invalid, target) }
-    let result = Commit.publish("$src\0", "$target\0")
-    if result == 1 { fail std.sys.io(.Exists, target) }
-    if result != 0 { fail std.sys.io(.Denied, target) }
+fn publish(src: str, target: str) needs { Publisher } fails { std.sys.IoError } {
+    Publisher.publish(src, target)?
 }
 
 // Avoid the full conversion cost for a predictable collision. The final move
 // is still exclusive because other workers can finish during processing.
-fn expected_name(j: Job) -> str {
-    let file = j.inputs[0]
+pub fn expected_name(j: Job) -> str {
+    let file = j.inputs[0u64]
     match j.tool.op {
         .Compress | .Restore | .Convert => "${stem(file)}.${j.tool.dest}"
         .Split => "${base(file)}.parts"
@@ -29,16 +22,16 @@ fn expected_name(j: Job) -> str {
 }
 
 pub fn execute(j: Job, bus: Bus) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Commit }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Publisher }
     fails { std.sys.IoError, Problem, Halt } {
     guard(bus, j.id)?
     if j.tool.op == .Check {
         external(j, "", bus)?
-        return bus.lang.text("Verified  ${j.inputs[0]}", "校验通过  ${j.inputs[0]}")
+        return bus.language().text("Verified  ${j.inputs[0u64]}", "校验通过  ${j.inputs[0u64]}")
     }
     let out = std.sys.Fs.resolve(output_dir(j))?
     if accepts_dir(j.tool.op) {
-        let source = j.inputs[0]
+        let source = j.inputs[0u64]
         let sep = if std.os.target() is .Windows { "\\" } else { "/" }
         let target = if std.os.target() is .Windows { std.text.lower(out) } else { out.clone() }
         let root = if std.os.target() is .Windows { std.text.lower(source) } else { source.clone() }
@@ -53,8 +46,8 @@ pub fn execute(j: Job, bus: Bus) -> str
     }
     std.sys.Fs.make_dir_all(out)?
     let (pid, nonce) = std.sys.Fs.temp_seed(out)
-    let temp = join(out, ".nx-batch-$pid-${j.id}-$nonce")
-    std.sys.Fs.create_dir_mode(temp, 448)?
+    let temp = join(out, ".blood-nx-batch-$pid-${j.id}-$nonce")
+    std.sys.Fs.create_dir_mode(temp, 448u32)?
     defer { std.sys.Fs.remove_tree(temp) ?? () }
 
     match j.tool.op {
@@ -71,10 +64,10 @@ pub fn execute(j: Job, bus: Bus) -> str
         fail Problem { en: "The job finished without producing any files.", zh: "处理结束但未生成文件" }
     }
     if !j.tool.dest.is_empty() {
-        if entries.len() != 1 || !(entries[0].kind is .File) || suffix(entries[0].name) != j.tool.dest {
+        if entries.len() != 1u64 || !(entries[0u64].kind is .File) || suffix(entries[0u64].name) != j.tool.dest {
             fail Problem { en: "The output does not match the requested format.", zh: "生成的文件与请求的格式不符" }
         }
-        if std.sys.Fs.stat(join(temp, entries[0].name))?.len == 0 {
+        if std.sys.Fs.stat(join(temp, entries[0u64].name))?.len == 0u64 {
             fail Problem { en: "The converter produced an empty file.", zh: "转换程序生成了空文件" }
         }
     }
@@ -83,29 +76,32 @@ pub fn execute(j: Job, bus: Bus) -> str
             fail Problem { en: "The tool produced an unsupported file type.", zh: "工具生成了不支持的文件类型" }
         }
     }
-    if entries.len() > 1 || j.tool.op == .Unpack {
-        let folder = join(out, "${stem(j.inputs[0])}-${j.tool.key}")
+    if entries.len() > 1u64 || j.tool.op == .Unpack {
+        let folder = join(out, "${stem(j.inputs[0u64])}-${j.tool.key}")
         publish(temp, folder)?
         return folder
     }
-    let file = entries[0].name
+    let file = entries[0u64].name
     let target = join(out, file)
     publish(join(temp, file), target)?
     target
 }
 
-pub fn process(j: Job, bus: Bus) -> Event needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Commit } {
+pub fn process(j: Job, bus: Bus) -> Event
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Publisher } {
     let id = j.id
     try {
         let path = execute(j, bus)?
         Event.Finished { id, phase: .Done, detail: move path }
     } catch {
-        Halt {} => Event.Finished { id, phase: .Cancelled, detail: bus.lang.text("Canceled", "已取消") }
+        Halt {} => Event.Finished { id, phase: .Cancelled, detail: bus.language().text("Canceled", "已取消") }
         Problem { en, zh } => Event.Finished {
-            id, phase: .Error, detail: bus.lang.text(move en, move zh)
+            id,
+            phase: .Error,
+            detail: bus.language().text(move en, move zh),
         }
         std.sys.IoError { kind, path } => {
-            let detail = io_detail(std.sys.IoError { kind, path }, bus.lang)
+            let detail = io_detail(std.sys.IoError { kind, path }, bus.language())
             Event.Finished { id, phase: .Error, detail: move detail }
         }
     }

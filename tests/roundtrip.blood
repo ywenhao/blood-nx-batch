@@ -1,6 +1,7 @@
-// Exercise the built CLI with disposable data, including paths with spaces
-// and non-ASCII characters. No ROM files or keys are needed.
-namespace nxbatch.roundtrip
+// Exercise the built Blood NX Batch CLI and headless screenshot renderer with
+// disposable data, including paths with spaces and non-ASCII characters.
+// No ROM files or keys are needed.
+namespace blood_nx_batch.roundtrip
 
 fn check(ok: bool, message: str) fails { std.sys.IoError } {
     if !ok { fail std.sys.io(.Invalid, message) }
@@ -20,7 +21,11 @@ fn execute(app: str, move args: Vec<str>, expected: u8, move env: Option<Vec<str
     let cmd = std.sys.command(app)
     cmd.args = move args
     cmd.env = move env
-    cmd.timeout_ns = if cmd.args[0] == "--help" { 15000000000u64 } else { 60000000000u64 }
+    cmd.timeout_ns = if cmd.args[0u64] == "--help" || cmd.args[0u64] == "--version" {
+        15000000000u64
+    } else {
+        60000000000u64
+    }
     let result = std.sys.Process.run_status(cmd)?
     let log = "${result.stdout}${result.stderr}"
     if result.status != (.Code { code: expected }) {
@@ -40,10 +45,22 @@ fn run(app: str, move args: Vec<str>, expected: u8) -> str
 fn environment(move overrides: Vec<str>) -> Vec<str> needs { std.sys.Env } {
     for (key, value) in std.sys.Env.vars() {
         if key == "LANGUAGE" || key == "LC_ALL" || key == "LC_MESSAGES" || key == "LANG" ||
-            key == "NX_BATCH_ENGINE" || key == "NX_TEST_SHAPE" || key.is_empty() { continue }
+            key == "BLOOD_NX_BATCH_ENGINE" || key == "NX_BATCH_ENGINE" ||
+            key == "NX_TEST_SHAPE" || key.is_empty() {
+            continue
+        }
         overrides.push("$key=$value")
     }
     overrides
+}
+
+fn version_and_help(app: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let ver = execute(app, ["--version"], 0u8, .None)?
+    check(ver.contains("blood-nx-batch 0.2.0"), "Unexpected --version output: $ver")?
+    let short_ver = execute(app, ["-V"], 0u8, .None)?
+    check(short_ver.contains("blood-nx-batch 0.2.0"), "Unexpected -V output: $short_ver")?
+    let help = execute(app, ["--help"], 0u8, .None)?
+    check(help.contains("blood-nx-batch --run"), "Unexpected --help output: $help")?
 }
 
 fn localization(app: str, root: str)
@@ -61,20 +78,41 @@ fn localization(app: str, root: str)
         (["LC_ALL=C", "LANGUAGE=zh_CN"], false),
         (["LANGUAGE=", "LC_MESSAGES=", "LANG=zh"], true),
         (["LANG=en_CN"], false),
-        (["LANG=zho"], false)
+        (["LANG=zho"], false),
     ]
     for (settings, chinese) in cases {
         let env = environment(settings.clone())
-        let help = execute(app, ["--help"], 0, .Some(move env))?
-        check(help.contains("拆分 XCI 分卷") == chinese && help.contains("Split XCI") != chinese,
-            "Wrong help language for ${std.text.join(settings, " ")}")?
+        let help = execute(app, ["--help"], 0u8, .Some(move env))?
+        check(
+            help.contains("拆分 XCI 分卷") == chinese && help.contains("Split XCI") != chinese,
+            "Wrong help language for ${std.text.join(settings, " ")}",
+        )?
     }
     std.sys.write_text("$root/empty.nsp", "")?
     for (locale, message) in [("zh_TW.UTF-8", "文件为空"), ("ja_JP.UTF-8", "The file is empty")] {
         let env = environment(["LANG=$locale"])
         let args: Vec<str> = ["--run", "split-nsp", "--out", "$root/empty-parts", "$root/empty.nsp"]
-        let log = execute(app, move args, 1, .Some(move env))?
+        let log = execute(app, move args, 1u8, .Some(move env))?
         check(log.contains(message), "Wrong error language for $locale\n$log")?
+    }
+}
+
+fn screenshots(app: str, root: str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !(std.os.target() is .Linux) { return }
+    let png_sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let shots: Vec<(str, Vec<str>)> = [
+        ("dark-red.png", ["--theme", "dark", "--accent", "red"]),
+        ("light-blue.png", ["--theme", "light", "--accent", "blue", "--demo"]),
+        ("dark-green-zh.png", ["--theme", "dark", "--accent", "green", "--lang", "zh", "--width", "830", "--height", "680"]),
+    ]
+    for (file, flags) in shots {
+        let out = "$root/$file"
+        let args: Vec<str> = ["--screenshot", out.clone()]
+        args.append_move(flags.clone())
+        let _ = execute(app, move args, 0u8, .None)?
+        let bytes = std.sys.Fs.read(out)?
+        check(bytes.len() > 1000u64 && std.bytes.starts_with(bytes.view_of(), png_sig), "Invalid PNG at $out")?
     }
 }
 
@@ -91,17 +129,17 @@ fn volumes(app: str, root: str)
         "5d51e51e3620de9a9b5691fa0551c53e111ff5a25e8099b766dd74462073e8ba",
         "2c997041a143e1f49a0053c13520fd05d5c30be75d5bae6dce26be783ab0156a",
         "ce00fdb9b94f6d65fc495f33611c2e6d45c82d42a01a6151754ee70afc912640",
-        "439a0a27bba7f60e40e827e0f09fb990f0e05a307e837cf953da53f6d458cc6b"
+        "439a0a27bba7f60e40e827e0f09fb990f0e05a307e837cf953da53f6d458cc6b",
     ]
-    for i in 0..sums.len() {
+    for i in 0u64..sums.len() {
         let data = Vec.new<u8>()
-        for j in 0..(255 * (100 + i)) { data.push((j % 255).to_u8()) }
+        for j in 0u64..(255u64 * (100u64 + i)) { data.push((j % 255u64).to_u8()) }
         std.sys.Fs.write("$folder/part $i.nsp", data)?
     }
-    let _ = run(app, ["split-nsp", "--out", parts.clone(), "--part-size", "1024", folder.clone()], 0)?
-    let _ = run(app, ["join-nsp", "--out", out.clone(), parts.clone()], 0)?
-    let _ = run(app, ["sha256", "--out", out.clone(), "--jobs", "10", folder.clone()], 0)?
-    for i in 0..sums.len() {
+    let _ = run(app, ["split-nsp", "--out", parts.clone(), "--part-size", "1024", folder.clone()], 0u8)?
+    let _ = run(app, ["join-nsp", "--out", out.clone(), parts.clone()], 0u8)?
+    let _ = run(app, ["sha256", "--out", out.clone(), "--jobs", "10", folder.clone()], 0u8)?
+    for i in 0u64..sums.len() {
         let name = "part $i.nsp"
         content("$out/$name", std.sys.Fs.read("$folder/$name")?)?
         content("$out/$name.sha256", "${sums[i]}  $name\n")?
@@ -109,38 +147,38 @@ fn volumes(app: str, root: str)
 
     // Only the manifest reveals the missing final part of the 25,500 byte input.
     std.sys.Fs.remove("$parts/part 0.nsp.parts/24")?
-    let _ = run(app, ["join-nsp", "--out", "$root/incomplete", "$parts/part 0.nsp.parts"], 1)?
+    let _ = run(app, ["join-nsp", "--out", "$root/incomplete", "$parts/part 0.nsp.parts"], 1u8)?
     empty("$root/incomplete")?
     std.sys.write_text("$out/part 1.nsp", "sentinel")?
-    let _ = run(app, ["join-nsp", "--out", out, "$parts/part 1.nsp.parts"], 1)?
+    let _ = run(app, ["join-nsp", "--out", out, "$parts/part 1.nsp.parts"], 1u8)?
     content("$root/output/part 1.nsp", "sentinel")?
     for (key, bad) in [("--jobs", "0"), ("--jobs", "11"), ("--level", "0"), ("--level", "20")] {
-        let _ = run(app, ["sha256", key.clone(), bad.clone(), "$folder/part 0.nsp"], 2)?
+        let _ = run(app, ["sha256", key.clone(), bad.clone(), "$folder/part 0.nsp"], 2u8)?
     }
 }
 
 fn hfs(name: str, data: [u8]) -> std.bytes.Bytes {
     let bytes = std.bytes.Bytes.new()
     bytes.push_str("HFS0")
-    bytes.push_u32_le(1)
-    bytes.push_u32_le((name.len() + 1).to_u32())
-    bytes.push_u32_le(0)
-    bytes.push_u64_le(0)
-    bytes.push_u64_le(data.len())
-    bytes.push_bytes(Vec.filled<u8>(48, 0))
+    bytes.push_u32_le(1u32)
+    bytes.push_u32_le((name.len() + 1u64).to_u32())
+    bytes.push_u32_le(0u32)
+    bytes.push_u64_le(0u64)
+    bytes.push_u64_le(data.len)
+    bytes.push_bytes(Vec.filled<u8>(48u64, 0u8))
     bytes.push_str(name)
-    bytes.push_byte(0)
+    bytes.push_byte(0u8)
     bytes.push_bytes(data)
     bytes
 }
 
 fn image(path: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let bytes = std.bytes.Bytes.new()
-    bytes.push_bytes(Vec.filled<u8>(256, 0))
+    bytes.push_bytes(Vec.filled<u8>(256u64, 0u8))
     bytes.push_str("HEAD")
-    bytes.push_bytes(Vec.filled<u8>(44, 0))
-    bytes.push_u64_le(512)
-    bytes.push_bytes(Vec.filled<u8>(200, 0))
+    bytes.push_bytes(Vec.filled<u8>(44u64, 0u8))
+    bytes.push_u64_le(512u64)
+    bytes.push_bytes(Vec.filled<u8>(200u64, 0u8))
     bytes.push_bytes(hfs("update", hfs(name, "original bytes")))
     std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move bytes))?
 }
@@ -150,25 +188,25 @@ fn formats(app: str, root: str)
     let source = "$root/sample.xci"
     let out = "$root/output"
     std.sys.write_text(source, "0123456789")?
-    let _ = run(app, ["split-xci", "--part-size", "4", "--out", "$root/parts", source.clone()], 0)?
-    let _ = run(app, ["join-xci", "--out", out.clone(), "$root/parts/sample.xci.parts/00"], 0)?
+    let _ = run(app, ["split-xci", "--part-size", "4", "--out", "$root/parts", source.clone()], 0u8)?
+    let _ = run(app, ["join-xci", "--out", out.clone(), "$root/parts/sample.xci.parts/00"], 0u8)?
     content("$out/sample.xci", "0123456789")?
 
     let patch = "$root/demo.ips"
     std.sys.write_text(patch, "PATCH\0\0\x01\0\x02AB\0\0\x06\0\0\0\x03XEOF")?
-    let _ = run(app, ["ips", "--ips", patch.clone(), "--out", out.clone(), source.clone()], 0)?
+    let _ = run(app, ["ips", "--ips", patch.clone(), "--out", out.clone(), source.clone()], 0u8)?
     content(source, "0123456789")?
     content("$out/patched-sample.xci", "0AB345XXX9")?
     std.sys.write_text(patch, "PATCH\0")?
-    let _ = run(app, ["ips", "--ips", patch, "--out", "$root/invalid", source], 1)?
+    let _ = run(app, ["ips", "--ips", patch, "--out", "$root/invalid", source], 1u8)?
     empty("$root/invalid")?
 
     let file = "$root/test.xci"
     image(file, "item.dat")?
-    let _ = run(app, ["firmware", "--out", out.clone(), file.clone()], 0)?
+    let _ = run(app, ["firmware", "--out", out.clone(), file.clone()], 0u8)?
     content("$out/test-update/item.dat", "original bytes")?
     image(file, "../escape")?
-    let _ = run(app, ["firmware", "--out", "$root/unsafe-name", file], 1)?
+    let _ = run(app, ["firmware", "--out", "$root/unsafe-name", file], 1u8)?
     empty("$root/unsafe-name")?
 }
 
@@ -176,14 +214,14 @@ fn collisions(app: str, root: str)
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     for dir in ["a", "b"] {
         std.sys.Fs.make_dir_all("$root/$dir")?
-        std.sys.Fs.write("$root/$dir/same.nsp", Vec.filled<u8>(1000, dir.byte(0)))?
+        std.sys.Fs.write("$root/$dir/same.nsp", Vec.filled<u8>(1000u64, dir.byte(0u64)))?
     }
     let out = "$root/dedup"
     let args: Vec<str> = ["sha256", "--out", out.clone(), "$root/a", "$root/b"]
-    let _ = run(app, args.clone(), 1)?
-    check(std.sys.Fs.list(out)?.len() == 1, "Expected one output after a collision")?
+    let _ = run(app, args.clone(), 1u8)?
+    check(std.sys.Fs.list(out)?.len() == 1u64, "Expected one output after a collision")?
     let before = std.sys.Fs.read("$out/same.nsp.sha256")?
-    let _ = run(app, move args, 1)?
+    let _ = run(app, move args, 1u8)?
     content("$out/same.nsp.sha256", before)?
 }
 
@@ -193,10 +231,10 @@ fn partial_inputs(app: str, root: str)
     let missing = "$root/missing.nsp"
     let out = "$root/some-missing"
     std.sys.write_text(source, "still processed")?
-    let log = run(app, ["sha256", "--out", out.clone(), source.clone(), missing.clone()], 1)?
+    let log = run(app, ["sha256", "--out", out.clone(), source.clone(), missing.clone()], 1u8)?
     check(log.contains("missing.nsp"), "Missing input was not reported\n$log")?
     check(std.sys.Fs.stat("$out/readable.nsp.sha256")?.kind is .File, "Skipped readable input")?
-    let _ = run(app, ["pack-nsp", source, "$root/a/same.nsp", missing], 2)?
+    let _ = run(app, ["pack-nsp", source, "$root/a/same.nsp", missing], 2u8)?
 }
 
 fn external_parts(app: str, root: str)
@@ -206,26 +244,26 @@ fn external_parts(app: str, root: str)
     std.sys.Fs.make_dir_all(pieces)?
     for (prefix, names, ext) in [
         ("title", [".xc0", ".XC1", ".xc2"], "xci"),
-        ("pack", [".NSP.001", ".nsp.002", ".NSP.003"], "nsp")
+        ("pack", [".NSP.001", ".nsp.002", ".NSP.003"], "nsp"),
     ] {
         let expected = std.bytes.Bytes.new()
-        for i in 0..names.len() {
-            let bytes = Vec.filled<u8>(8, i.to_u8())
+        for i in 0u64..names.len() {
+            let bytes = Vec.filled<u8>(8u64, i.to_u8())
             std.sys.Fs.write("$pieces/$prefix${names[i]}", bytes)?
             expected.push_bytes(bytes)
         }
-        let _ = run(app, ["join-$ext", "--out", out.clone(), "$pieces/$prefix${names[0]}"], 0)?
+        let _ = run(app, ["join-$ext", "--out", out.clone(), "$pieces/$prefix${names[0u64]}"], 0u8)?
         let found = 0u64
         for entry in std.sys.Fs.list(out)? {
             if !entry.name.starts_with("$prefix.") { continue }
             check(std.text.lower(entry.name) == "$prefix.$ext", "Wrong output name ${entry.name}")?
             content("$out/${entry.name}", expected)?
-            found += 1
+            found += 1u64
         }
-        check(found == 1, "Expected a single $prefix.$ext")?
+        check(found == 1u64, "Expected a single $prefix.$ext")?
     }
     std.sys.Fs.remove("$pieces/title.XC1")?
-    let _ = run(app, ["join-xci", "--out", "$root/gap", pieces], 1)?
+    let _ = run(app, ["join-xci", "--out", "$root/gap", pieces], 1u8)?
     empty("$root/gap")?
 }
 
@@ -234,8 +272,8 @@ fn external_parts(app: str, root: str)
 fn fake_engine(args: Vec<str>)
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let shape = std.sys.Env.var("NX_TEST_SHAPE") ?? fail std.sys.io(.Invalid, "NX_TEST_SHAPE")
-    for i in 1..args.len() {
-        if args[i - 1] != "-o" { continue }
+    for i in 1u64..args.len() {
+        if args[i - 1u64] != "-o" { continue }
         let dir = args[i]
         match shape {
             "extra" => {
@@ -258,10 +296,9 @@ fn invalid_output(app: str, root: str)
     let program = std.sys.Process.self_path()?
     for shape in ["empty", "folder", "extra"] {
         let out = "$root/invalid-$shape"
-        let env = environment(["NX_BATCH_ENGINE=$program", "NX_TEST_SHAPE=$shape"])
+        let env = environment(["BLOOD_NX_BATCH_ENGINE=$program", "NX_TEST_SHAPE=$shape"])
         let args: Vec<str> = ["--run", "nsz", "--out", out.clone(), "$root/readable.nsp"]
-        let log = execute(app, move args, 1, .Some(move env))?
-        // A failed launch also exits 1. Check that the CLI rejected the actual output.
+        let log = execute(app, move args, 1u8, .Some(move env))?
         let rejected = if shape == "empty" {
             log.contains("empty file") || log.contains("空文件")
         } else {
@@ -275,7 +312,10 @@ fn invalid_output(app: str, root: str)
 fn inspect(dir: str, mut mains: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     for entry in std.sys.Fs.list(dir)? {
         let path = "$dir/${entry.name}"
-        check(!entry.name.starts_with(".nx-batch-"), "Staging data left behind at $path")?
+        check(
+            !entry.name.starts_with(".blood-nx-batch-") && !entry.name.starts_with(".nx-batch-"),
+            "Staging data left behind at $path",
+        )?
         if entry.kind is .Dir { inspect(path, mut mains)? }
         else if entry.name == "main" { mains.push(move path) }
     }
@@ -285,45 +325,49 @@ fn engine(app: str, root: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
     let folder = "$root/homebrew"
     std.sys.Fs.make_dir_all("$folder/exefs")?
-    let data = std.sys.Random.bytes(200) ?? fail std.sys.io(.Invalid, "Random test data")
-    data.append_move(Vec.filled<u8>(1048576, 0))
+    let data = std.sys.Random.bytes(200u64) ?? fail std.sys.io(.Invalid, "Random test data")
+    data.append_move(Vec.filled<u8>(1048576u64, 0u8))
     std.sys.Fs.write("$folder/exefs/main", data)?
-    let _ = run(app, ["nup", "--out", "$folder/nested", folder.clone()], 1)?
+    let _ = run(app, ["nup", "--out", "$folder/nested", folder.clone()], 1u8)?
     check(!std.sys.Fs.exists("$folder/nested")?, "Nested output was created")?
     let out = "$root/packages"
-    let _ = run(app, ["nup", "--level", "3", "--out", out.clone(), folder], 0)?
+    let _ = run(app, ["nup", "--level", "3", "--out", out.clone(), folder], 0u8)?
     let files = std.sys.Fs.list(out)?
-    check(files.len() == 1 && files[0].name.ends_with(".nup"), "Expected a single NUP archive")?
-    let file = "$out/${files[0].name}"
-    let _ = run(app, ["verify", file.clone()], 0)?
-    let _ = run(app, ["unnup", "--out", "$root/restored", file], 0)?
+    check(files.len() == 1u64 && files[0u64].name.ends_with(".nup"), "Expected a single NUP archive")?
+    let file = "$out/${files[0u64].name}"
+    let _ = run(app, ["verify", file.clone()], 0u8)?
+    let _ = run(app, ["unnup", "--out", "$root/restored", file], 0u8)?
     let mains = Vec.new<str>()
     inspect("$root/restored", mut mains)?
-    check(mains.len() == 1, "Expected a single restored main")?
-    content(mains[0], data)?
+    check(mains.len() == 1u64, "Expected a single restored main")?
+    content(mains[0u64], data)?
 }
 
 fn suite(args: Vec<str>)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random }
     fails { std.sys.IoError } {
-    if !args.is_empty() && args[0] == "--machine-readable" {
+    if !args.is_empty() && args[0u64] == "--machine-readable" {
         fake_engine(args)?
         return
     }
-    check(args.len() == 1 || (args.len() == 2 && args[1] == "--engine"),
-        "Usage: roundtrip PATH-TO-NX-BATCH [--engine]")?
-    let app = std.sys.Fs.resolve(args[0])?
-    let tmp = std.r#test.TempDir.with_prefix("nx-batch")?
+    check(
+        args.len() == 1u64 || (args.len() == 2u64 && args[1u64] == "--engine"),
+        "Usage: roundtrip PATH-TO-BLOOD-NX-BATCH [--engine]",
+    )?
+    let app = std.sys.Fs.resolve(args[0u64])?
+    let tmp = std.r#test.TempDir.with_prefix("blood-nx-batch")?
     defer std.r#test.TempDir.close_quiet(move tmp)
     let root = tmp.path()
+    version_and_help(app)?
     localization(app, root)?
+    screenshots(app, root)?
     volumes(app, root)?
     formats(app, root)?
     collisions(app, root)?
     partial_inputs(app, root)?
     external_parts(app, root)?
     invalid_output(app, root)?
-    if args.len() == 2 { engine(app, root)? }
+    if args.len() == 2u64 { engine(app, root)? }
     let mains = Vec.new<str>()
     inspect(root, mut mains)?
     std.sys.Stdio.write_out("Round-trip checks passed.\n")?

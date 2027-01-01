@@ -26,14 +26,14 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-19 lld-19 patchelf curl unzip libwayland-dev libxcb1-dev \
+          sudo apt-get install -y clang-19 lld-19 lld patchelf curl unzip libwayland-dev libxcb1-dev \
             libxcb-randr0-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev \
             libfontconfig1-dev libdbus-1-dev libvulkan1 mesa-vulkan-drivers fonts-noto-cjk libwebkit2gtk-4.1-0
           echo "BLOOD_CC=/usr/bin/clang-19" >> "$GITHUB_ENV"
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.25
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.30
         with:
-          version: 0.0.25
-      - name: Install the pinned Linux renderer
+          version: 0.0.30
+      - name: Install pinned Linux renderer
         if: runner.os == 'Linux'
         run: |
           archive="$(blood run scripts/portable.blood -- --renderer-only)"
@@ -41,60 +41,68 @@ jobs:
           sudo cp -r "$RUNNER_TEMP/wgpu/include/webgpu" /usr/local/include/
           sudo cp "$RUNNER_TEMP/wgpu/lib/libwgpu_native.so" /usr/local/lib/
           sudo ldconfig
-      - name: Verify source
+      - name: Verify source, tests, and benchmarks
         run: |
           blood --version
           blood pkg fetch
           blood check --frozen
           blood lint --frozen
           blood test --frozen
-      - name: Build and exercise the portable package
+          blood test --frozen --release
+          blood bench --samples 10
+      - name: Build and verify portable package
         shell: bash
         run: |
           set -eu
           mkdir -p build
-          blood build --frozen --release --opt 3 -o build/nx-batch
+          blood build --frozen --release --opt 3 --lto thin -o build/blood-nx-batch
           blood run scripts/portable.blood
           unpacked="$RUNNER_TEMP/unpacked"
           mkdir -p "$unpacked"
           if [[ "$RUNNER_OS" == macOS ]]; then
-            ditto -x -k dist/nx-batch-*.zip "$unpacked"
-            app=("$unpacked"/nx-batch-*/"NX Batch.app/Contents/MacOS/nx-batch")
+            ditto -x -k dist/blood-nx-batch-*.zip "$unpacked"
+            app=("$unpacked"/blood-nx-batch-*/"Blood NX Batch.app/Contents/MacOS/blood-nx-batch")
           else
-            tar -xzf dist/nx-batch-*.tar.gz -C "$unpacked"
-            app=("$unpacked"/nx-batch-*/nx-batch)
+            tar -xzf dist/blood-nx-batch-*.tar.gz -C "$unpacked"
+            app=("$unpacked"/blood-nx-batch-*/blood-nx-batch)
           fi
           blood run tests/roundtrip.blood -- "${app[0]}" --engine
           if [[ "$RUNNER_OS" == Linux ]]; then
-            "${app[0]}" --screenshot build/window.png
+            "${app[0]}" --screenshot build/window-dark.png --theme dark --accent red
+            "${app[0]}" --screenshot build/window-light.png --theme light --accent red
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: nx-batch-${{ matrix.os }}
+          name: blood-nx-batch-${{ matrix.os }}
           if-no-files-found: error
           path: |
             dist/*.zip
             dist/*.tar.gz
-            build/window.png
+            build/window-*.png
 
   windows-cross:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       BLOOD_CPU: generic
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.25
+      - name: Install host Clang for Blood script runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 curl xz-utils
+          echo "BLOOD_CC=/usr/bin/clang-19" >> "$GITHUB_ENV"
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.30
         with:
-          version: 0.0.25
+          version: 0.0.30
       - run: blood pkg fetch
-      - run: bash scripts/windows-cross.sh
+      - run: blood run scripts/windows_cross.blood
       - uses: actions/upload-artifact@v4
         with:
           name: windows-unsigned-binary
-          path: build/nx-batch.exe
+          path: build/blood-nx-batch.exe
           if-no-files-found: error
           retention-days: 1
 
@@ -108,17 +116,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      # The two standalone Blood scripts do not link ui.desktop.
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-      - name: Install Blood for packaging and tests
+      - name: Install Blood 0.0.30 for packaging and tests
         shell: pwsh
         run: |
           $dest = Join-Path $env:RUNNER_TEMP 'blood'
           $zip = "$dest.zip"
-          Invoke-WebRequest 'https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-windows-x86_64.zip' -OutFile $zip
-          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914') {
+          Invoke-WebRequest 'https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-windows-x86_64.zip' -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec') {
             throw 'Blood checksum mismatch'
           }
           Expand-Archive $zip -DestinationPath $dest
@@ -130,13 +137,13 @@ jobs:
           name: windows-unsigned-binary
           path: build
       - run: blood run scripts/portable.blood
-      - name: Test the extracted Windows archive
+      - name: Test extracted Windows archive
         run: |
           $unpacked = Join-Path $env:RUNNER_TEMP 'unpacked'
-          Expand-Archive dist/nx-batch-windows-x86_64.zip -DestinationPath $unpacked
-          blood run tests/roundtrip.blood -- "$unpacked\nx-batch-windows-x86_64\nx-batch.exe" --engine
+          Expand-Archive dist/blood-nx-batch-windows-x86_64.zip -DestinationPath $unpacked
+          blood run tests/roundtrip.blood -- "$unpacked\blood-nx-batch-windows-x86_64\blood-nx-batch.exe" --engine
       - uses: actions/upload-artifact@v4
         with:
-          name: nx-batch-windows-2025
+          name: blood-nx-batch-windows-2025
           path: dist/*.zip
           if-no-files-found: error

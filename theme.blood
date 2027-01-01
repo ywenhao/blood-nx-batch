@@ -1,0 +1,365 @@
+namespace blood_nx_batch
+
+pub const BLOOD_RED: u32 = 0xDC1F3A
+pub const SWATCH_RED: u32 = 0xDC1F3A
+pub const SWATCH_GREEN: u32 = 0x16B882
+pub const SWATCH_BLUE: u32 = 0x2F7CF6
+
+@derive(Copy, Eq, Show)
+pub enum ThemeMode { Dark, Light }
+
+@derive(Copy, Eq, Show)
+pub enum Accent { Red, Green, Blue }
+
+pub fn ThemeMode.key(mode: ThemeMode) -> str {
+    match mode {
+        .Dark => "dark"
+        .Light => "light"
+    }
+}
+
+pub fn ThemeMode.parse(raw: str) -> ThemeMode {
+    if std.text.ascii_lower_str(raw.trim()) == "light" { .Light } else { .Dark }
+}
+
+pub fn ThemeMode.toggle(mode: ThemeMode) -> ThemeMode {
+    match mode {
+        .Dark => .Light
+        .Light => .Dark
+    }
+}
+
+pub fn Accent.key(accent: Accent) -> str {
+    match accent {
+        .Red => "red"
+        .Green => "green"
+        .Blue => "blue"
+    }
+}
+
+pub fn Accent.parse(raw: str) -> Accent {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "green" { .Green }
+    else if lower == "blue" { .Blue }
+    else { .Red }
+}
+
+pub fn Accent.swatch(accent: Accent) -> u32 {
+    match accent {
+        .Red => SWATCH_RED
+        .Green => SWATCH_GREEN
+        .Blue => SWATCH_BLUE
+    }
+}
+
+@derive(Eq)
+pub struct Palette {
+    bg: u32
+    panel: u32
+    control: u32
+    line: u32
+    hover: u32
+    pressed: u32
+    secondary_bg: u32
+    secondary_hover: u32
+    secondary_border: u32
+    text: u32
+    body: u32
+    muted: u32
+    tray: u32
+    help_border: u32
+    tip_bg: u32
+    tip_border: u32
+    tip_line: u32
+    tip_shadow: f32
+    danger: u32
+    retry: u32
+    accent: u32
+    accent_brand: u32
+    accent_hover: u32
+    accent_pressed: u32
+    accent_on: u32
+    accent_shade: u32
+    accent_shade_border: u32
+    accent_help_hover: u32
+    logo_bg: u32
+    logo_border: u32
+    logo_drop: u32
+    logo_highlight: u32
+    logo_mark: u32
+    col_xci: u32
+    col_nsp: u32
+    col_tools: u32
+}
+
+pub fn palette(mode: ThemeMode, accent: Accent) -> Palette {
+    match mode {
+        .Dark => dark_palette(accent)
+        .Light => light_palette(accent)
+    }
+}
+
+priv fn dark_palette(accent: Accent) -> Palette {
+    match accent {
+        .Red => Palette {
+            bg: 0x0E1014
+            panel: 0x161920
+            control: 0x1C2029
+            line: 0x2B313E
+            hover: 0x232936
+            pressed: 0x2E3545
+            secondary_bg: 0x212631
+            secondary_hover: 0x2B3240
+            secondary_border: 0x384152
+            text: 0xF3F5F8
+            body: 0xCAD1DE
+            muted: 0x8F9AAF
+            tray: 0x616D82
+            help_border: 0x525E73
+            tip_bg: 0x1E232D
+            tip_border: 0x3E485B
+            tip_line: 0x323B4B
+            tip_shadow: 0.42
+            danger: 0xFF7B89
+            retry: 0x7AB8FF
+            accent: 0xFF5A72
+            accent_brand: 0xCA1631
+            accent_hover: 0xDC1F3A
+            accent_pressed: 0xA81229
+            accent_on: 0xFFFFFF
+            accent_shade: 0x36151E
+            accent_shade_border: 0x632435
+            accent_help_hover: 0x3D1823
+            logo_bg: 0x1F1016
+            logo_border: 0x6E1B2B
+            logo_drop: BLOOD_RED
+            logo_highlight: 0xFF6B81
+            logo_mark: 0xFFFFFF
+            col_xci: 0xFF5A72
+            col_nsp: 0xE68A6E
+            col_tools: 0xC49BFF
+        }
+        .Green => Palette {
+            bg: 0x0E1214
+            panel: 0x161B20
+            control: 0x1C2229
+            line: 0x2B343D
+            hover: 0x232C35
+            pressed: 0x2E3A46
+            secondary_bg: 0x212932
+            secondary_hover: 0x2C3641
+            secondary_border: 0x394552
+            text: 0xF2F6F5
+            body: 0xC8D3D1
+            muted: 0x8DA0A3
+            tray: 0x5E7279
+            help_border: 0x4E616B
+            tip_bg: 0x1D252C
+            tip_border: 0x3C4D58
+            tip_line: 0x31404B
+            tip_shadow: 0.40
+            danger: 0xFF7E86
+            retry: 0x7AB8FF
+            accent: 0x4CE0B3
+            accent_brand: 0x1FA87B
+            accent_hover: 0x29BE8D
+            accent_pressed: 0x178863
+            accent_on: 0x041F16
+            accent_shade: 0x13342B
+            accent_shade_border: 0x225B4B
+            accent_help_hover: 0x173F34
+            logo_bg: 0x0F221C
+            logo_border: 0x1F634D
+            logo_drop: 0x22B886
+            logo_highlight: 0x7AEAC4
+            logo_mark: 0xFFFFFF
+            col_xci: 0x4CE0B3
+            col_nsp: 0x7CB8FF
+            col_tools: 0xB8A4FF
+        }
+        .Blue => Palette {
+            bg: 0x0D1117
+            panel: 0x151B24
+            control: 0x1B222E
+            line: 0x2A3444
+            hover: 0x222C3B
+            pressed: 0x2D394C
+            secondary_bg: 0x202938
+            secondary_hover: 0x2B374A
+            secondary_border: 0x38475E
+            text: 0xF2F5FA
+            body: 0xC8D2E3
+            muted: 0x8C9BB5
+            tray: 0x5F6F8C
+            help_border: 0x4E5F7A
+            tip_bg: 0x1C2431
+            tip_border: 0x3A4A63
+            tip_line: 0x2F3D53
+            tip_shadow: 0.42
+            danger: 0xFF7E86
+            retry: 0x7AB8FF
+            accent: 0x6AA9FF
+            accent_brand: 0x2165D6
+            accent_hover: 0x2F74E6
+            accent_pressed: 0x1A52B3
+            accent_on: 0xFFFFFF
+            accent_shade: 0x152845
+            accent_shade_border: 0x274B7D
+            accent_help_hover: 0x1A3154
+            logo_bg: 0x101B2E
+            logo_border: 0x234D8F
+            logo_drop: 0x2F7CF6
+            logo_highlight: 0x82B7FF
+            logo_mark: 0xFFFFFF
+            col_xci: 0x6AA9FF
+            col_nsp: 0x52D9C2
+            col_tools: 0xBCA6FF
+        }
+    }
+}
+
+priv fn light_palette(accent: Accent) -> Palette {
+    match accent {
+        .Red => Palette {
+            bg: 0xF5F6F8
+            panel: 0xFFFFFF
+            control: 0xF7F8FA
+            line: 0xDDE1E9
+            hover: 0xEEF0F5
+            pressed: 0xE2E6EE
+            secondary_bg: 0xFFFFFF
+            secondary_hover: 0xF0F2F6
+            secondary_border: 0xCED4DF
+            text: 0x14171F
+            body: 0x3B4354
+            muted: 0x5D677A
+            tray: 0x8D96A8
+            help_border: 0xB8C0CE
+            tip_bg: 0xFFFFFF
+            tip_border: 0xCFD5E0
+            tip_line: 0xE6E9F0
+            tip_shadow: 0.16
+            danger: 0xC4192E
+            retry: 0x1D5BD6
+            accent: 0xC41832
+            accent_brand: 0xCA1631
+            accent_hover: 0xB2142B
+            accent_pressed: 0x941023
+            accent_on: 0xFFFFFF
+            accent_shade: 0xFDECEF
+            accent_shade_border: 0xF6C4CD
+            accent_help_hover: 0xFCE2E7
+            logo_bg: 0x1C1015
+            logo_border: 0xC41832
+            logo_drop: BLOOD_RED
+            logo_highlight: 0xFF6B81
+            logo_mark: 0xFFFFFF
+            col_xci: 0xC41832
+            col_nsp: 0xC2572A
+            col_tools: 0x7444C8
+        }
+        .Green => Palette {
+            bg: 0xF4F7F6
+            panel: 0xFFFFFF
+            control: 0xF6F9F8
+            line: 0xDAE3E0
+            hover: 0xECF2F0
+            pressed: 0xDFE9E6
+            secondary_bg: 0xFFFFFF
+            secondary_hover: 0xEDF4F1
+            secondary_border: 0xC7D6D1
+            text: 0x121A18
+            body: 0x374744
+            muted: 0x566965
+            tray: 0x889B96
+            help_border: 0xB0C2BC
+            tip_bg: 0xFFFFFF
+            tip_border: 0xCBD8D4
+            tip_line: 0xE4ECEA
+            tip_shadow: 0.15
+            danger: 0xC4192E
+            retry: 0x1D5BD6
+            accent: 0x0B7A54
+            accent_brand: 0x0A7E55
+            accent_hover: 0x086B48
+            accent_pressed: 0x06563A
+            accent_on: 0xFFFFFF
+            accent_shade: 0xE7F7F0
+            accent_shade_border: 0xB2E4CF
+            accent_help_hover: 0xDBF2E8
+            logo_bg: 0x0F211B
+            logo_border: 0x0E8A5F
+            logo_drop: 0x14A372
+            logo_highlight: 0x7CE6C0
+            logo_mark: 0xFFFFFF
+            col_xci: 0x0B7A54
+            col_nsp: 0x1E62CC
+            col_tools: 0x7346C8
+        }
+        .Blue => Palette {
+            bg: 0xF4F6FA
+            panel: 0xFFFFFF
+            control: 0xF6F8FC
+            line: 0xDAE1ED
+            hover: 0xECF0F8
+            pressed: 0xDFE6F3
+            secondary_bg: 0xFFFFFF
+            secondary_hover: 0xEDF1F9
+            secondary_border: 0xC6D1E3
+            text: 0x121722
+            body: 0x374257
+            muted: 0x57647D
+            tray: 0x8895AE
+            help_border: 0xB1BDD1
+            tip_bg: 0xFFFFFF
+            tip_border: 0xCAD4E4
+            tip_line: 0xE4E9F3
+            tip_shadow: 0.16
+            danger: 0xC4192E
+            retry: 0x1D5BD6
+            accent: 0x1B57CC
+            accent_brand: 0x1F5FD6
+            accent_hover: 0x194FB8
+            accent_pressed: 0x144099
+            accent_on: 0xFFFFFF
+            accent_shade: 0xEBF2FF
+            accent_shade_border: 0xBCD4FE
+            accent_help_hover: 0xDFEBFF
+            logo_bg: 0x101A2C
+            logo_border: 0x2264DF
+            logo_drop: 0x2970F0
+            logo_highlight: 0x82B5FF
+            logo_mark: 0xFFFFFF
+            col_xci: 0x1B57CC
+            col_nsp: 0x0D7D6E
+            col_tools: 0x7245C7
+        }
+    }
+}
+
+pub fn category_tone(p: Palette, col: u64) -> u32 {
+    if col == 0u64 { p.col_xci }
+    else if col == 1u64 { p.col_nsp }
+    else { p.col_tools }
+}
+
+// WCAG 2.1 relative luminance and contrast ratio for automated palette verification.
+priv fn channel_linear(c: u32) -> f64 {
+    let s = c.to_f64() / 255.0
+    if s <= 0.03928 { s / 12.92 } else { std.f64.pow((s + 0.055) / 1.055, 2.4) }
+}
+
+pub fn relative_luminance(hex: u32) -> f64 {
+    let r = channel_linear((hex >> 16u32) & 255u32)
+    let g = channel_linear((hex >> 8u32) & 255u32)
+    let b = channel_linear(hex & 255u32)
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+pub fn contrast_ratio(a: u32, b: u32) -> f64 {
+    let la = relative_luminance(a)
+    let lb = relative_luminance(b)
+    let hi = if la > lb { la } else { lb }
+    let lo = if la > lb { lb } else { la }
+    (hi + 0.05) / (lo + 0.05)
+}

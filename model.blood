@@ -1,18 +1,47 @@
-namespace nxbatch
+namespace blood_nx_batch
 
+pub const APP_NAME: str = "Blood NX Batch"
+pub const APP_BIN: str = "blood-nx-batch"
+pub const APP_VERSION: str = "0.2.0"
 pub const MAX_JOBS: u64 = 10
 pub const MAX_LEVEL: u64 = 19
 pub const DEFAULT_LEVEL: u64 = 18
 pub const FAT32_PART: u64 = 4294901760
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Show)
 pub enum Language { English, Chinese }
+
+@derive(Copy, Eq, Show)
+pub enum LangPref { System, English, Chinese }
+
+pub fn LangPref.key(pref: LangPref) -> str {
+    match pref {
+        .System => "system"
+        .English => "en"
+        .Chinese => "zh"
+    }
+}
+
+pub fn LangPref.parse(raw: str) -> LangPref {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "en" || lower == "english" { .English }
+    else if lower == "zh" || lower == "chinese" { .Chinese }
+    else { .System }
+}
+
+pub fn LangPref.resolve(pref: LangPref, system_lang: Language) -> Language {
+    match pref {
+        .System => system_lang
+        .English => .English
+        .Chinese => .Chinese
+    }
+}
 
 pub fn Language.text(lang: Language, move en: str, move zh: str) -> str {
     if lang == .Chinese { move zh } else { move en }
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Show)
 pub enum Op {
     Compress, Restore, Convert, Split, Join, Pack, Unpack,
     Firmware, Check, Digest, Patch, Nup, Nx, Expand
@@ -35,8 +64,11 @@ pub fn catalog(lang: Language) -> Vec<Tool> {
         Tool { key: "split-xci", title: lang.text("Split XCI", "拆分 XCI 分卷"), op: .Split, ext: "xci" },
         Tool { key: "join-xci", title: lang.text("Join XCI parts", "合并 XCI 分卷"), op: .Join, dest: "xci" },
         Tool {
-            key: "pack-xci", title: lang.text("Merge updates & DLC", "合入更新与 DLC"),
-            op: .Pack, ext: "xci", dest: "xci"
+            key: "pack-xci",
+            title: lang.text("Merge updates & DLC", "合入更新与 DLC"),
+            op: .Pack,
+            ext: "xci",
+            dest: "xci",
         },
         Tool { key: "firmware", title: lang.text("Extract update files", "提取更新分区"), op: .Firmware, ext: "xci" },
 
@@ -46,8 +78,11 @@ pub fn catalog(lang: Language) -> Vec<Tool> {
         Tool { key: "split-nsp", title: lang.text("Split NSP", "拆分 NSP 分卷"), op: .Split, ext: "nsp" },
         Tool { key: "join-nsp", title: lang.text("Join NSP parts", "合并 NSP 分卷"), op: .Join, dest: "nsp" },
         Tool {
-            key: "pack-nsp", title: lang.text("Merge updates & DLC", "合入更新与 DLC"),
-            op: .Pack, ext: "nsp", dest: "nsp"
+            key: "pack-nsp",
+            title: lang.text("Merge updates & DLC", "合入更新与 DLC"),
+            op: .Pack,
+            ext: "nsp",
+            dest: "nsp",
         },
         Tool { key: "unpack", title: lang.text("Split multi-title NSP", "拆解多标题包"), op: .Unpack, ext: "nsp" },
 
@@ -88,9 +123,24 @@ pub struct Prefs {
     parallel: u64 = 3
     level: u64 = DEFAULT_LEVEL
     out: str = ""
+    theme: str = "dark"
+    accent: str = "red"
+    lang: str = "system"
 }
 
-@derive(Copy, Eq)
+pub fn Prefs.theme_mode(p: Prefs) -> ThemeMode {
+    ThemeMode.parse(p.theme)
+}
+
+pub fn Prefs.accent_color(p: Prefs) -> Accent {
+    Accent.parse(p.accent)
+}
+
+pub fn Prefs.lang_pref(p: Prefs) -> LangPref {
+    LangPref.parse(p.lang)
+}
+
+@derive(Copy, Eq, Show)
 pub enum Phase { Waiting, Running, Stopping, Done, Error, Cancelled }
 
 pub fn active(p: Phase) -> bool {
@@ -123,10 +173,18 @@ pub struct Row {
 
 pub struct State {
     lang: Language = .English
+    system_lang: Language = .English
     prefs: Prefs = Prefs {}
     tools: Vec<Tool> = []
     selected: u64 = 0
     rows: Vec<Row> = []
+    row_index: Map<u64, u64> = Map.new<u64, u64>()
+    waiting_count: u64 = 0
+    active_count: u64 = 0
+    done_count: u64 = 0
+    error_count: u64 = 0
+    cancelled_count: u64 = 0
+    dispatch_cursor: u64 = 0
     next_id: u64 = 1
     running: bool = false
     ticking: bool = false
@@ -137,6 +195,7 @@ pub struct State {
     page: u64 = 0
     focus: u64 = 0
     level_help: bool = false
+    settings_open: bool = false
     cpu: u64 = 1
 }
 
@@ -163,9 +222,9 @@ pub fn output_dir(j: Job) -> str {
     if !j.out.is_empty() { return j.out.clone() }
     let input = j.inputs[0]
     if j.tool.op == .Join && (base(input) == "00" || base(input) == "0") {
-        return join(parent(parent(input)), "NX Batch")
+        return join(parent(parent(input)), APP_NAME)
     }
-    join(parent(input), "NX Batch")
+    join(parent(input), APP_NAME)
 }
 
 pub fn threads_for(cpu: u64, parallel: u64) -> u64 {

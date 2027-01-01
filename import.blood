@@ -1,4 +1,4 @@
-namespace nxbatch
+namespace blood_nx_batch
 
 pub fn is_first(path: str, dest: str) -> bool {
     let ext = suffix(path)
@@ -26,15 +26,32 @@ pub fn compatible(tool: Tool, path: str) -> bool {
 }
 
 fn candidate(t: Tool, path: str, patch: str) -> Job {
-    Job { id: 0, tool: t.clone(), inputs: [path.clone()], patch: patch.clone() }
+    Job { id: 0u64, tool: t.clone(), inputs: [path.clone()], patch: patch.clone() }
+}
+
+priv struct ScanItem {
+    path: str
+    resolved: bool
+}
+
+priv fn ignored_dir_name(name: str) -> bool {
+    name == APP_NAME || name == "NX Batch"
+}
+
+priv fn staging_name(name: str) -> bool {
+    name.starts_with(".blood-nx-batch-") || name.starts_with(".nx-batch-")
 }
 
 // Directory traversal runs on the same worker pool as conversions. Each directory
 // entry is checked without following symlinks, including links back to the root.
+// Children of already-resolved directories skip redundant resolve() syscalls.
 pub fn collect(batch: Import, bus: Bus) -> Event needs { std.sys.Fs } {
-    let lang = bus.lang
+    let lang = bus.language()
     let epoch = batch.epoch
-    let pending = batch.paths.clone()
+    let pending = Vec.with_capacity<ScanItem>(batch.paths.len())
+    for p in batch.paths {
+        pending.push(ScanItem { path: p.clone(), resolved: false })
+    }
     let visited = Set.new<str>()
     let paths = Vec.new<str>()
     let skipped = 0u64
@@ -45,17 +62,21 @@ pub fn collect(batch: Import, bus: Bus) -> Event needs { std.sys.Fs } {
     }
     while !pending.is_empty() && !bus.requests.is_closed() {
         if epoch != bus.scan_epoch.load(.Acquire) {
-            return .Loaded { epoch, jobs: [], note: "", unreadable: 0 }
+            return .Loaded { epoch, jobs: [], note: "", unreadable: 0u64 }
         }
-        let path = pending.pop() ?? break
-        let info = std.sys.Fs.lstat(path) catch {
+        let item = pending.pop() ?? break
+        let info = std.sys.Fs.lstat(item.path) catch {
             std.sys.IoError { .. } => {
-                unreadable += 1
-                if first_error.is_empty() { first_error = path.clone() }
+                unreadable += 1u64
+                if first_error.is_empty() { first_error = item.path.clone() }
                 continue
             }
         }
-        let full = std.sys.Fs.resolve(path) ?? path.clone()
+        let full = if item.resolved {
+            item.path
+        } else {
+            std.sys.Fs.resolve(item.path) ?? item.path.clone()
+        }
         if !visited.insert(full.clone()) { continue }
         if info.kind is .Dir {
             if accepts_dir(batch.tool.op) {
@@ -64,56 +85,58 @@ pub fn collect(batch: Import, bus: Bus) -> Event needs { std.sys.Fs } {
             }
             let entries = std.sys.Fs.list(full) catch {
                 std.sys.IoError { .. } => {
-                    unreadable += 1
+                    unreadable += 1u64
                     if first_error.is_empty() { first_error = full.clone() }
                     continue
                 }
             }
             for e in entries {
-                if e.kind is .Symlink || e.name.starts_with(".nx-batch-") { continue }
+                if e.kind is .Symlink || staging_name(e.name) { continue }
                 let child = join(full, e.name)
-                if e.kind is .Dir && (e.name == "NX Batch" || child == ignored) { continue }
-                pending.push(move child)
+                if e.kind is .Dir && (ignored_dir_name(e.name) || child == ignored) { continue }
+                pending.push(ScanItem { path: move child, resolved: true })
             }
         } else if info.kind is .File && !accepts_dir(batch.tool.op) &&
             compatible(batch.tool, full) && full != batch.patch {
             paths.push(move full)
         } else {
-            skipped += 1
+            skipped += 1u64
         }
     }
     paths.sort()
-    let jobs = Vec.new<Job>()
-    let read_error = if unreadable > 0 {
+    let jobs = Vec.with_capacity<Job>(paths.len())
+    let read_error = if unreadable > 0u64 {
         lang.text("Unreadable inputs  $unreadable  $first_error", "无法读取 $unreadable 项  $first_error")
     } else { "" }
-    if unreadable > 0 && (paths.is_empty() || batch.tool.op is .Pack) {
+    if unreadable > 0u64 && (paths.is_empty() || batch.tool.op is .Pack) {
         return .Loaded { epoch, jobs: [], note: move read_error, unreadable }
     }
     if batch.tool.op is .Pack {
-        if paths.len() < 2 {
+        if paths.len() < 2u64 {
             let note = lang.text("Select the base with at least one update or DLC.", "请一起选择本体及至少一个更新或 DLC")
             return .Loaded { epoch, jobs: [], note: move note, unreadable }
         }
         let first = 0u64
-        while first < paths.len() && suffix(paths[first]) != batch.tool.ext { first += 1 }
+        while first < paths.len() && suffix(paths[first]) != batch.tool.ext { first += 1u64 }
         if first == paths.len() {
             let note = lang.text("Missing the base ${batch.tool.ext} file.", "缺少 ${batch.tool.ext} 本体文件")
             return .Loaded { epoch, jobs: [], note: move note, unreadable }
         }
-        if first > 0 {
+        if first > 0u64 {
             let chosen = paths[first].clone()
-            paths[first] = paths[0].clone()
-            paths[0] = move chosen
+            paths[first] = paths[0u64].clone()
+            paths[0u64] = move chosen
         }
-        jobs.push(Job { id: 0, tool: batch.tool.clone(), inputs: move paths })
+        jobs.push(Job { id: 0u64, tool: batch.tool.clone(), inputs: move paths })
     } else {
         for p in paths { jobs.push(candidate(batch.tool, p, batch.patch)) }
     }
-    let note = if unreadable > 0 {
+    let note = if unreadable > 0u64 {
         move read_error
     } else if jobs.is_empty() {
         lang.text("No readable files match this tool.", "未找到可读且符合当前操作的文件")
-    } else if skipped > 0 { lang.text("Skipped $skipped", "已跳过 $skipped 项") } else { "" }
+    } else if skipped > 0u64 {
+        lang.text("Skipped $skipped", "已跳过 $skipped 项")
+    } else { "" }
     Event.Loaded { epoch, jobs: move jobs, note: move note, unreadable }
 }

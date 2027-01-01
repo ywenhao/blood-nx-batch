@@ -1,0 +1,403 @@
+// Pure-Blood app icon generator for Blood NX Batch.
+// Renders an anti-aliased (4x4 supersampled SDF) Blood-aligned crimson teardrop
+// with stacked batch chevrons and writes PNG, Windows ICO, and macOS ICNS assets.
+namespace blood_nx_batch.icon_gen
+
+@derive(Copy)
+struct Color4 {
+    r: f32
+    g: f32
+    b: f32
+    a: f32
+}
+
+fn clamp01(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = clamp01((x - edge0) / (edge1 - edge0))
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn mix_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn rgb(hex: u32, a: f32) -> Color4 {
+    Color4 {
+        r: ((hex >> 16u32) & 255u32).to_f32() / 255.0,
+        g: ((hex >> 8u32) & 255u32).to_f32() / 255.0,
+        b: (hex & 255u32).to_f32() / 255.0,
+        a,
+    }
+}
+
+fn over(dst: Color4, src: Color4) -> Color4 {
+    let sa = clamp01(src.a)
+    let da = clamp01(dst.a)
+    let out_a = sa + da * (1.0 - sa)
+    if out_a <= 0.00001 {
+        return Color4 { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    }
+    Color4 {
+        r: (src.r * sa + dst.r * da * (1.0 - sa)) / out_a,
+        g: (src.g * sa + dst.g * da * (1.0 - sa)) / out_a,
+        b: (src.b * sa + dst.b * da * (1.0 - sa)) / out_a,
+        a: out_a,
+    }
+}
+
+// Signed distance to a rounded box centered at (cx, cy) with half-extents (hx, hy) and corner radius r.
+fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let dx = std.f32.abs(px - cx) - (hx - r)
+    let dy = std.f32.abs(py - cy) - (hy - r)
+    let ox = if dx > 0.0 { dx } else { 0.0 }
+    let oy = if dy > 0.0 { dy } else { 0.0 }
+    let outside = std.f32.sqrt(ox * ox + oy * oy)
+    let inside = if dx > dy { dx } else { dy }
+    let inside_clamped = if inside < 0.0 { inside } else { 0.0 }
+    outside + inside_clamped - r
+}
+
+// Signed distance to a line segment from (ax, ay) to (bx, by).
+fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax
+    let pay = py - ay
+    let bax = bx - ax
+    let bay = by - ay
+    let denom = bax * bax + bay * bay
+    let h = if denom > 0.0 { clamp01((pax * bax + pay * bay) / denom) } else { 0.0 }
+    let dx = pax - bax * h
+    let dy = pay - bay * h
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+// Exact signed distance to a tangent-continuous Blood teardrop:
+// tip at (cx, tip_y), circular belly at (cx, cy) with radius r.
+fn sd_teardrop(px: f32, py: f32, cx: f32, cy: f32, tip_y: f32, r: f32) -> f32 {
+    let x = std.f32.abs(px - cx)
+    let h = cy - tip_y
+    // Tangent point on the right side of the circle:
+    // sin(alpha) = r / h, cos(alpha) = sqrt(h^2 - r^2) / h.
+    let sin_a = r / h
+    let cos_a = std.f32.sqrt(h * h - r * r) / h
+    // Tangent contact point relative to (cx, cy): (r * cos_a, -r * sin_a).
+    let tx = r * cos_a
+    let ty = cy - r * sin_a
+    // Distance to circle belly.
+    let d_circle = std.f32.sqrt(x * x + (py - cy) * (py - cy)) - r
+    // Distance to upper tangent cone (segment from (0, tip_y) to (tx, ty)).
+    let d_seg = sd_segment(x, py, 0.0, tip_y, tx, ty)
+    // Determine if point lies inside the upper cone triangle.
+    // Outward normal of right tangent edge is (cos_a, -sin_a).
+    let edge_signed = (x - 0.0) * cos_a + (py - tip_y) * (-sin_a)
+    let above_chord = py <= ty
+    if py <= tip_y {
+        return std.f32.sqrt(x * x + (py - tip_y) * (py - tip_y))
+    }
+    if above_chord && edge_signed <= 0.0 {
+        // Inside the upper cone; negative distance to the boundary.
+        let inner = -edge_signed
+        return if -inner < d_circle { -inner } else { d_circle }
+    }
+    if py <= ty + (x - tx) * (sin_a / cos_a) {
+        return d_seg
+    }
+    d_circle
+}
+
+fn sample_icon(x: f32, y: f32, px_size: f32) -> Color4 {
+    let aa = std.num.max(0.06f32, 0.9f32 * px_size)
+    let out = Color4 { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+
+    // 1. Dark crimson-obsidian rounded squircle tile.
+    let d_tile = sd_rounded_box(x, y, 12.0, 12.0, 10.6, 10.6, 4.9)
+    let tile_cov = 1.0 - smoothstep(-aa, aa, d_tile)
+    if tile_cov <= 0.0001 { return out }
+
+    let rx = (x - 12.0) / 11.5
+    let ry = (y - 10.2) / 11.5
+    let radial = clamp01(std.f32.sqrt(rx * rx + ry * ry))
+    let bg_r = mix_f32(0.185, 0.068, radial)
+    let bg_g = mix_f32(0.062, 0.044, radial)
+    let bg_b = mix_f32(0.095, 0.062, radial)
+    out = over(out, Color4 { r: bg_r, g: bg_g, b: bg_b, a: tile_cov })
+
+    // Subtle crimson inner rim highlight along the squircle border.
+    let rim = smoothstep(-1.15, -0.45, d_tile) * (1.0 - smoothstep(-0.35, 0.05, d_tile))
+    let rim_top = clamp01(1.0 - y / 22.0)
+    let rim_col = Color4 {
+        r: mix_f32(0.32, 0.62, rim_top),
+        g: mix_f32(0.08, 0.14, rim_top),
+        b: mix_f32(0.13, 0.22, rim_top),
+        a: rim * tile_cov * 0.85,
+    }
+    out = over(out, rim_col)
+
+    // 2. Soft drop shadow beneath the Blood teardrop.
+    let d_shadow = sd_teardrop(x, y - 0.55, 12.0, 14.35, 2.75, 6.55)
+    let shadow_a = (1.0 - smoothstep(-0.4, 1.35, d_shadow)) * 0.45 * tile_cov
+    if shadow_a > 0.001 {
+        out = over(out, Color4 { r: 0.02, g: 0.0, b: 0.01, a: shadow_a })
+    }
+
+    // 3. Official Blood Crimson teardrop (#DC1F3A with depth & specular gleam).
+    let d_drop = sd_teardrop(x, y, 12.0, 14.25, 2.65, 6.45)
+    let drop_cov = (1.0 - smoothstep(-aa, aa, d_drop)) * tile_cov
+    if drop_cov > 0.0001 {
+        let grad_t = clamp01(((x - 7.5) * 0.45 + (y - 3.0) * 0.85) / 18.0)
+        // Top-left luminous ruby (#F73652) -> Blood crimson (#DC1F3A) -> deep ruby (#A61128).
+        let dr = mix_f32(0.968, 0.651, grad_t)
+        let dg = mix_f32(0.212, 0.067, grad_t)
+        let db = mix_f32(0.322, 0.157, grad_t)
+        out = over(out, Color4 { r: dr, g: dg, b: db, a: drop_cov })
+
+        // Specular crescent gleam along the upper-left flank of the drop.
+        let gx = (x - 9.35) / 1.45
+        let gy = (y - 10.6) / 3.45
+        let gleam = (1.0 - smoothstep(0.35, 1.15, std.f32.sqrt(gx * gx + gy * gy)))
+            * smoothstep(-0.2, -1.1, d_drop) * 0.24
+        if gleam > 0.001 {
+            out = over(out, Color4 { r: 1.0, g: 0.72, b: 0.78, a: gleam * drop_cov })
+        }
+
+        // Subtle crisp rim sheen around the drop silhouette.
+        let drop_rim = smoothstep(-0.95, -0.25, d_drop) * (1.0 - smoothstep(-0.15, 0.05, d_drop))
+        out = over(out, Color4 { r: 1.0, g: 0.42, b: 0.50, a: drop_rim * drop_cov * 0.30 })
+    }
+
+    // 4. Two crisp stacked white NX Batch chevrons inside the drop belly.
+    let d_top_l = sd_segment(x, y, 8.35, 13.75, 12.0, 11.45)
+    let d_top_r = sd_segment(x, y, 12.0, 11.45, 15.65, 13.75)
+    let d_bot_l = sd_segment(x, y, 8.35, 17.35, 12.0, 15.05)
+    let d_bot_r = sd_segment(x, y, 12.0, 15.05, 15.65, 17.35)
+    let d_top = if d_top_l < d_top_r { d_top_l } else { d_top_r }
+    let d_bot = if d_bot_l < d_bot_r { d_bot_l } else { d_bot_r }
+    let d_chev = if d_top < d_bot { d_top } else { d_bot }
+
+    // Subtle dark crimson halo behind chevrons for contrast at small sizes.
+    let chev_shadow = (1.0 - smoothstep(0.65, 1.35, d_chev)) * drop_cov * 0.28
+    if chev_shadow > 0.001 {
+        out = over(out, Color4 { r: 0.25, g: 0.02, b: 0.06, a: chev_shadow })
+    }
+    let half_w = 0.78f32
+    let chev_cov = (1.0 - smoothstep(half_w - aa, half_w + aa, d_chev)) * tile_cov
+    if chev_cov > 0.0001 {
+        out = over(out, rgb(0xFFFFFF, chev_cov * 0.98))
+    }
+
+    out
+}
+
+fn to_byte(v: f32) -> u8 {
+    let clamped = clamp01(v)
+    let scaled = clamped * 255.0 + 0.5
+    if scaled >= 255.0 { 255u8 } else { scaled.to_u8() }
+}
+
+// 4x4 stratified supersampling per pixel for silky edges at every icon resolution.
+fn render_rgba(size: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(size * size * 4u64)
+    let inv = 24.0f32 / size.to_f32()
+    let sub: [f32; 4] = [0.125, 0.375, 0.625, 0.875]
+    for py in 0u64..size {
+        for px in 0u64..size {
+            let sr = 0.0f32
+            let sg = 0.0f32
+            let sb = 0.0f32
+            let sa = 0.0f32
+            for sy in 0u64..4u64 {
+                let y = (py.to_f32() + sub[sy]) * inv
+                for sx in 0u64..4u64 {
+                    let x = (px.to_f32() + sub[sx]) * inv
+                    let c = sample_icon(x, y, inv)
+                    sr += c.r * c.a
+                    sg += c.g * c.a
+                    sb += c.b * c.a
+                    sa += c.a
+                }
+            }
+            let alpha = sa / 16.0
+            if alpha <= 0.0001 {
+                out.push(0u8)
+                out.push(0u8)
+                out.push(0u8)
+                out.push(0u8)
+            } else {
+                out.push(to_byte(sr / sa))
+                out.push(to_byte(sg / sa))
+                out.push(to_byte(sb / sa))
+                out.push(to_byte(alpha))
+            }
+        }
+    }
+    out
+}
+
+fn crc32(data: [u8]) -> u32 {
+    let crc = 0xFFFFFFFFu32
+    for i in 0u64..data.len {
+        crc = crc ^ data[i].to_u32()
+        for _bit in 0u64..8u64 {
+            let mask = if (crc & 1u32) != 0u32 { 0xEDB88320u32 } else { 0u32 }
+            crc = (crc >> 1u32) ^ mask
+        }
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+fn adler32(data: [u8]) -> u32 {
+    let a = 1u32
+    let b = 0u32
+    for i in 0u64..data.len {
+        a = (a + data[i].to_u32()) % 65521u32
+        b = (b + a) % 65521u32
+    }
+    (b << 16u32) | a
+}
+
+fn push_chunk(mut out: std.bytes.Bytes, tag: [u8], payload: [u8]) {
+    out.push_u32_be(payload.len.to_u32())
+    let crc_buf = std.bytes.Bytes.with_capacity(4u64 + payload.len)
+    crc_buf.push_bytes(tag)
+    crc_buf.push_bytes(payload)
+    out.push_bytes(crc_buf.view_of())
+    out.push_u32_be(crc32(crc_buf.view_of()))
+}
+
+fn zlib_stored(raw: [u8]) -> std.bytes.Bytes {
+    let z = std.bytes.Bytes.with_capacity(raw.len + (raw.len / 65535u64 + 1u64) * 5u64 + 6u64)
+    z.push_byte(0x78u8)
+    z.push_byte(0x01u8)
+    let pos = 0u64
+    let max_block = 65535u64
+    loop {
+        let left = raw.len - pos
+        let take = if left > max_block { max_block } else { left }
+        let final_flag = if pos + take >= raw.len { 1u8 } else { 0u8 }
+        z.push_byte(final_flag)
+        let len16 = take.to_u16()
+        let nlen16 = len16 ^ 0xFFFFu16
+        z.push_u16_le(len16)
+        z.push_u16_le(nlen16)
+        if take > 0u64 {
+            z.push_bytes(raw[pos..pos + take])
+        }
+        pos += take
+        if pos >= raw.len { break }
+    }
+    z.push_u32_be(adler32(raw))
+    z
+}
+
+fn encode_png(size: u64, rgba: [u8]) -> Vec<u8> {
+    let row_bytes = size * 4u64
+    let raw = std.bytes.Bytes.with_capacity(size * (row_bytes + 1u64))
+    for y in 0u64..size {
+        raw.push_byte(0u8)
+        let off = y * row_bytes
+        raw.push_bytes(rgba[off..off + row_bytes])
+    }
+    let idat = zlib_stored(raw.view_of())
+    let png = std.bytes.Bytes.with_capacity(64u64 + idat.len())
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    png.push_bytes(sig)
+
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(size.to_u32())
+    ihdr.push_u32_be(size.to_u32())
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(6u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    push_chunk(mut png, "IHDR", ihdr.view_of())
+    push_chunk(mut png, "IDAT", idat.view_of())
+    push_chunk(mut png, "IEND", "")
+    std.bytes.Bytes.into_vec(move png)
+}
+
+fn encode_ico(sizes: [u64], images: Vec<Vec<u8>>) -> Vec<u8> {
+    let count = sizes.len
+    let out = std.bytes.Bytes.new()
+    out.push_u16_le(0u16)
+    out.push_u16_le(1u16)
+    out.push_u16_le(count.to_u16())
+    let offset = 6u64 + count * 16u64
+    for i in 0u64..count {
+        let dim = if sizes[i] >= 256u64 { 0u8 } else { sizes[i].to_u8() }
+        let len = images[i].len()
+        out.push_byte(dim)
+        out.push_byte(dim)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_u16_le(1u16)
+        out.push_u16_le(32u16)
+        out.push_u32_le(len.to_u32())
+        out.push_u32_le(offset.to_u32())
+        offset += len
+    }
+    for i in 0u64..count {
+        out.push_bytes(images[i].view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn encode_icns(chunks: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let total = 8u64
+    for (_tag, data) in chunks {
+        total += 8u64 + data.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_str("icns")
+    out.push_u32_be(total.to_u32())
+    for (tag, data) in chunks {
+        out.push_str(tag)
+        out.push_u32_be((8u64 + data.len()).to_u32())
+        out.push_bytes(data.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn generate(out_dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+
+    let ico_sizes: [u64; 5] = [16u64, 32u64, 48u64, 64u64, 256u64]
+    let ico_pngs = Vec.with_capacity<Vec<u8>>(5u64)
+    for i in 0u64..5u64 {
+        let s = ico_sizes[i]
+        let rgba = render_rgba(s)
+        ico_pngs.push(encode_png(s, rgba.view_of()))
+    }
+    let png_256 = ico_pngs[4u64].clone()
+    let ico = encode_ico(ico_sizes, ico_pngs)
+    std.sys.Fs.write(std.path.join(out_dir, "icon.ico"), ico)?
+    std.sys.Fs.write(std.path.join(out_dir, "icon.png"), png_256)?
+
+    let png_128 = encode_png(128u64, render_rgba(128u64).view_of())
+    let png_512 = encode_png(512u64, render_rgba(512u64).view_of())
+    let icns = encode_icns([
+        ("ic07", move png_128),
+        ("ic08", move png_256),
+        ("ic09", move png_512),
+    ])
+    std.sys.Fs.write(std.path.join(out_dir, "AppIcon.icns"), icns)?
+    std.sys.Stdio.write_out("Generated Blood-aligned icon assets in $out_dir\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let out_dir = if args.len() >= 1u64 { args[0u64].clone() } else { "assets" }
+        try {
+            generate(out_dir)?
+            0u8
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("$path: ${kind.message()}")
+                1u8
+            }
+        }
+    }
+}

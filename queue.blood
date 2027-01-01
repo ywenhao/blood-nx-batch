@@ -1,4 +1,6 @@
-namespace nxbatch
+namespace blood_nx_batch
+
+pub const PAGE_SIZE: u64 = 50u64
 
 pub struct Import {
     epoch: u64 = 0
@@ -20,7 +22,7 @@ pub enum Event {
 }
 
 pub struct Bus {
-    lang: Language
+    lang_code: std.sync.Atomic<u64>
     requests: std.sync.Channel<Request>
     events: std.sync.Channel<Event>
     cancelled: std.sync.Mutex<Set<u64>>
@@ -29,16 +31,25 @@ pub struct Bus {
 
 pub fn Bus.open(lang: Language) -> Bus {
     Bus {
-        lang,
-        requests: std.sync.Channel.new<Request>(0)
-        events: std.sync.Channel.new<Event>(0)
-        cancelled: std.sync.Mutex.new(Set.new<u64>())
-        scan_epoch: std.sync.Atomic.new<u64>(0)
+        lang_code: std.sync.Atomic.new<u64>(if lang == .Chinese { 1u64 } else { 0u64 }),
+        requests: std.sync.Channel.new<Request>(0u64),
+        events: std.sync.Channel.new<Event>(0u64),
+        cancelled: std.sync.Mutex.new(Set.new<u64>()),
+        scan_epoch: std.sync.Atomic.new<u64>(0u64),
     }
 }
 
+pub fn Bus.language(bus: Bus) -> Language {
+    if bus.lang_code.load(.Acquire) != 0u64 { .Chinese } else { .English }
+}
+
+pub fn Bus.set_language(bus: Bus, lang: Language) {
+    bus.lang_code.store(if lang == .Chinese { 1u64 } else { 0u64 }, .Release)
+}
+
 pub fn Bus.release(move bus: Bus) {
-    let Bus { requests, events, cancelled, scan_epoch, .. } = move bus
+    let Bus { lang_code, requests, events, cancelled, scan_epoch } = move bus
+    let _ = std.sync.Atomic.into_inner(move lang_code)
     std.sync.Channel.release(move requests)
     std.sync.Channel.release(move events)
     let _ = std.sync.Mutex.into_inner(move cancelled)
@@ -54,84 +65,229 @@ pub fn send_event(bus: Bus, move e: Event) {
     let _ = bus.events.send(move e)
 }
 
+priv fn inc_phase(mut s: State, phase: Phase) {
+    match phase {
+        .Waiting => s.waiting_count += 1u64
+        .Running | .Stopping => s.active_count += 1u64
+        .Done => s.done_count += 1u64
+        .Error => s.error_count += 1u64
+        .Cancelled => s.cancelled_count += 1u64
+    }
+}
+
+priv fn dec_phase(mut s: State, phase: Phase) {
+    match phase {
+        .Waiting => if s.waiting_count > 0u64 { s.waiting_count -= 1u64 }
+        .Running | .Stopping => if s.active_count > 0u64 { s.active_count -= 1u64 }
+        .Done => if s.done_count > 0u64 { s.done_count -= 1u64 }
+        .Error => if s.error_count > 0u64 { s.error_count -= 1u64 }
+        .Cancelled => if s.cancelled_count > 0u64 { s.cancelled_count -= 1u64 }
+    }
+}
+
+pub fn rebuild_index(mut s: State) {
+    s.row_index = Map.new<u64, u64>()
+    s.waiting_count = 0u64
+    s.active_count = 0u64
+    s.done_count = 0u64
+    s.error_count = 0u64
+    s.cancelled_count = 0u64
+    s.dispatch_cursor = 0u64
+    for i in 0u64..s.rows.len() {
+        let id = s.rows[i].job.id
+        let phase = s.rows[i].phase
+        s.row_index.insert(id, i)
+        inc_phase(mut s, phase)
+    }
+}
+
+priv fn index_synced(s: State) -> bool {
+    s.row_index.len() == s.rows.len()
+        && s.waiting_count + s.active_count + s.done_count + s.error_count + s.cancelled_count == s.rows.len()
+}
+
+priv fn ensure_index(mut s: State) {
+    if !index_synced(s) {
+        rebuild_index(mut s)
+    }
+}
+
+pub fn push_row(mut s: State, move row: Row) {
+    ensure_index(mut s)
+    let idx = s.rows.len()
+    let id = row.job.id
+    let phase = row.phase
+    s.rows.push(move row)
+    s.row_index.insert(id, idx)
+    inc_phase(mut s, phase)
+}
+
+priv fn set_row_phase(mut s: State, idx: u64, next: Phase) {
+    let prev = s.rows[idx].phase
+    if prev == next { return }
+    dec_phase(mut s, prev)
+    s.rows[idx].phase = next
+    inc_phase(mut s, next)
+}
+
+pub fn find_row_index(s: State, id: u64) -> Option<u64> {
+    if index_synced(s) {
+        return s.row_index.lookup(id)
+    }
+    for i in 0u64..s.rows.len() {
+        if s.rows[i].job.id == id { return .Some(i) }
+    }
+    .None
+}
+
 pub fn count_active(s: State) -> u64 {
+    if index_synced(s) { return s.active_count }
     let n = 0u64
     for row in s.rows {
-        if active(row.phase) { n += 1 }
+        if active(row.phase) { n += 1u64 }
     }
     n
 }
 
 pub fn count_phase(s: State, phase: Phase) -> u64 {
+    if index_synced(s) {
+        match phase {
+            .Waiting => return s.waiting_count
+            .Done => return s.done_count
+            .Error => return s.error_count
+            .Cancelled => return s.cancelled_count
+            _ => {}
+        }
+    }
     let n = 0u64
     for row in s.rows {
-        if row.phase == phase { n += 1 }
+        if row.phase == phase { n += 1u64 }
     }
     n
 }
 
+pub fn clear_finished(mut s: State) {
+    s.rows.retain { row => row.phase == .Waiting || active(row.phase) }
+    rebuild_index(mut s)
+    s.page = 0u64
+    s.focus = 0u64
+    s.notice = ""
+}
+
 pub fn dispatch(mut s: State, bus: Bus, now: u64) {
-    let busy = count_active(s)
-    for row in mut s.rows {
-        if busy >= s.prefs.parallel { break }
-        if row.phase != .Waiting { continue }
-        if !s.running && !row.retry_pending { continue }
-        row.retry_pending = false
-        row.job.threads = threads_for(s.cpu, s.prefs.parallel)
-        row.job.level = s.prefs.level
-        row.job.engine = s.engine.clone()
-        row.job.out = s.prefs.out.clone()
-        row.started = now
-        row.elapsed = 0
-        row.stage = s.lang.text("Working", "进行中")
-        row.phase = .Running
-        let _ = bus.requests.send(Request.Run { job: row.job.clone() })
-        busy += 1
+    ensure_index(mut s)
+    let busy = s.active_count
+    if s.waiting_count > 0u64 && busy < s.prefs.parallel {
+        let threads = threads_for(s.cpu, s.prefs.parallel)
+        let start = if s.running {
+            std.num.min(s.dispatch_cursor, s.rows.len())
+        } else {
+            0u64
+        }
+        let next_cursor = start
+        let saw_unstarted_wait = false
+        for i in start..s.rows.len() {
+            if busy >= s.prefs.parallel || s.waiting_count == 0u64 { break }
+            if s.rows[i].phase != .Waiting {
+                if s.running && !saw_unstarted_wait { next_cursor = i + 1u64 }
+                continue
+            }
+            if !s.running && !s.rows[i].retry_pending {
+                saw_unstarted_wait = true
+                continue
+            }
+            s.rows[i].retry_pending = false
+            s.rows[i].job.threads = threads
+            s.rows[i].job.level = s.prefs.level
+            s.rows[i].job.engine = s.engine.clone()
+            s.rows[i].job.out = s.prefs.out.clone()
+            s.rows[i].started = now
+            s.rows[i].elapsed = 0u64
+            s.rows[i].stage = s.lang.text("Working", "进行中")
+            set_row_phase(mut s, i, .Running)
+            let _ = bus.requests.send(Request.Run { job: s.rows[i].job.clone() })
+            busy += 1u64
+            if s.running && !saw_unstarted_wait { next_cursor = i + 1u64 }
+        }
+        if s.running { s.dispatch_cursor = next_cursor }
     }
-    if s.running && busy == 0 && s.scanning == 0 {
+    if s.running && s.active_count == 0u64 && s.scanning == 0u64 {
         s.running = false
-        let done = count_phase(s, .Done)
-        let failed = count_phase(s, .Error)
+        let done = s.done_count
+        let failed = s.error_count
         s.notice = s.lang.text("Done $done   Failed $failed", "已完成 $done 项，失败 $failed 项")
     }
 }
 
 pub fn cancel(mut s: State, bus: Bus, id: u64) {
-    if id == 0 {
+    ensure_index(mut s)
+    if id == 0u64 {
         s.running = false
-        let _ = bus.scan_epoch.fetch_add(1, .AcqRel)
+        let _ = bus.scan_epoch.fetch_add(1u64, .AcqRel)
         s.notice = s.lang.text("Queue canceled.", "已取消队列")
+        for i in 0u64..s.rows.len() {
+            let phase = s.rows[i].phase
+            if phase == .Waiting {
+                set_row_phase(mut s, i, .Cancelled)
+                s.rows[i].retry_pending = false
+            } else if phase == .Running {
+                let job_id = s.rows[i].job.id
+                set_row_phase(mut s, i, .Stopping)
+                bus.cancelled.with { mut ids => let _ = ids.insert(job_id) }
+            }
+        }
+        return
     }
-    for row in mut s.rows {
-        if id != 0 && row.job.id != id { continue }
-        if row.phase == .Waiting {
-            row.phase = .Cancelled
-            row.retry_pending = false
-        } else if row.phase == .Running {
-            row.phase = .Stopping
-            bus.cancelled.with { mut ids => let _ = ids.insert(row.job.id) }
+    if s.row_index.lookup(id) is .Some(i) {
+        let phase = s.rows[i].phase
+        if phase == .Waiting {
+            set_row_phase(mut s, i, .Cancelled)
+            s.rows[i].retry_pending = false
+        } else if phase == .Running {
+            set_row_phase(mut s, i, .Stopping)
+            bus.cancelled.with { mut ids => let _ = ids.insert(id) }
         }
     }
 }
 
 pub fn retry(mut s: State, id: u64) {
-    let idle = s.scanning == 0 && count_phase(s, .Waiting) == 0 && count_active(s) == 0
-    for row in mut s.rows {
-        if id != 0 && row.job.id != id { continue }
-        if row.phase == .Error || row.phase == .Cancelled {
+    ensure_index(mut s)
+    let idle = s.scanning == 0u64 && s.waiting_count == 0u64 && s.active_count == 0u64
+    if id != 0u64 {
+        if s.row_index.lookup(id) is .Some(i) {
+            let phase = s.rows[i].phase
+            if phase == .Error || phase == .Cancelled {
+                if idle { s.running = true }
+                if i < s.dispatch_cursor { s.dispatch_cursor = i }
+                set_row_phase(mut s, i, .Waiting)
+                s.rows[i].percent = 0u64
+                s.rows[i].bytes = 0u64
+                s.rows[i].result = ""
+                s.rows[i].stage = ""
+                s.rows[i].elapsed = 0u64
+                s.rows[i].retry_pending = true
+            }
+        }
+        return
+    }
+    for i in 0u64..s.rows.len() {
+        let phase = s.rows[i].phase
+        if phase == .Error || phase == .Cancelled {
             if idle { s.running = true }
-            row.phase = .Waiting
-            row.percent = 0
-            row.bytes = 0
-            row.result = ""
-            row.stage = ""
-            row.elapsed = 0
-            row.retry_pending = true
+            if i < s.dispatch_cursor { s.dispatch_cursor = i }
+            set_row_phase(mut s, i, .Waiting)
+            s.rows[i].percent = 0u64
+            s.rows[i].bytes = 0u64
+            s.rows[i].result = ""
+            s.rows[i].stage = ""
+            s.rows[i].elapsed = 0u64
+            s.rows[i].retry_pending = true
         }
     }
 }
 
 pub fn enqueue(mut s: State, move jobs: Vec<Job>, note: str) {
+    ensure_index(mut s)
     let added = 0u64
     let seen = Set.new<str>()
     for row in s.rows {
@@ -139,49 +295,47 @@ pub fn enqueue(mut s: State, move jobs: Vec<Job>, note: str) {
             let _ = seen.insert(job_key(row.job))
         }
     }
-    for job in mut jobs {
+    for job in move jobs {
         if !seen.insert(job_key(job)) { continue }
-        job.id = s.next_id
-        s.next_id += 1
-        s.rows.push(Row { job: job.clone() })
-        added += 1
+        let assigned = job
+        assigned.id = s.next_id
+        s.next_id += 1u64
+        push_row(mut s, Row { job: move assigned })
+        added += 1u64
     }
     s.notice = s.lang.text("Added $added  $note", "新增 $added 项  $note")
-    if added > 0 { s.page = (s.rows.len() - 1) / PAGE_SIZE }
+    if added > 0u64 { s.page = (s.rows.len() - 1u64) / PAGE_SIZE }
 }
 
 fn job_key(job: Job) -> str {
     "${job.tool.key}\0${job.patch}\0${std.text.join(job.inputs, "\0")}"
 }
 
-pub const PAGE_SIZE: u64 = 50
-
 pub fn receive(mut s: State, bus: Bus, move event: Event, now: u64) {
+    ensure_index(mut s)
     match move event {
         .Loaded { epoch, jobs, note, .. } => {
-            if s.scanning > 0 { s.scanning -= 1 }
+            if s.scanning > 0u64 { s.scanning -= 1u64 }
             if epoch != bus.scan_epoch.load(.Acquire) { return }
             enqueue(mut s, move jobs, note)
         }
         .Progress { id, percent, bytes, stage } => {
-            for row in mut s.rows {
-                if row.job.id != id || !active(row.phase) { continue }
-                row.stage = move stage
-                row.percent = std.num.min(99u64, percent)
-                row.bytes = bytes
-                row.elapsed = now - std.num.min(now, row.started)
-                break
+            if s.row_index.lookup(id) is .Some(i) {
+                if active(s.rows[i].phase) {
+                    s.rows[i].stage = move stage
+                    s.rows[i].percent = std.num.min(99u64, percent)
+                    s.rows[i].bytes = bytes
+                    s.rows[i].elapsed = now - std.num.min(now, s.rows[i].started)
+                }
             }
         }
         .Finished { id, phase, detail } => {
             bus.cancelled.with { mut ids => let _ = ids.remove(id) }
-            for row in mut s.rows {
-                if row.job.id != id { continue }
-                row.phase = phase
-                row.elapsed = now - std.num.min(now, row.started)
-                row.result = move detail
-                if phase == .Done { row.percent = 100 }
-                break
+            if s.row_index.lookup(id) is .Some(i) {
+                set_row_phase(mut s, i, phase)
+                s.rows[i].elapsed = now - std.num.min(now, s.rows[i].started)
+                s.rows[i].result = move detail
+                if phase == .Done { s.rows[i].percent = 100u64 }
             }
         }
     }

@@ -1,0 +1,133 @@
+namespace blood_nx_batch
+
+test "default preferences use dark mode and Blood crimson red" {
+    let p = Prefs {}
+    assert p.theme == "dark"
+    assert p.accent == "red"
+    assert p.theme_mode() == .Dark
+    assert p.accent_color() == .Red
+    assert p.parallel == 3u64
+    assert p.level == DEFAULT_LEVEL
+    assert p.out.is_empty()
+}
+
+test "theme mode and accent parsing handle case, whitespace, and unknown values" {
+    assert ThemeMode.parse("dark") == .Dark
+    assert ThemeMode.parse("DARK") == .Dark
+    assert ThemeMode.parse("light") == .Light
+    assert ThemeMode.parse("  Light \n") == .Light
+    assert ThemeMode.parse("") == .Dark
+    assert ThemeMode.parse("midnight") == .Dark
+    assert ThemeMode.Dark.toggle() == .Light
+    assert ThemeMode.Light.toggle() == .Dark
+    assert ThemeMode.Dark.key() == "dark"
+    assert ThemeMode.Light.key() == "light"
+
+    assert Accent.parse("red") == .Red
+    assert Accent.parse("RED") == .Red
+    assert Accent.parse("green") == .Green
+    assert Accent.parse("  Green ") == .Green
+    assert Accent.parse("blue") == .Blue
+    assert Accent.parse("BLUE") == .Blue
+    assert Accent.parse("") == .Red
+    assert Accent.parse("purple") == .Red
+    assert Accent.Red.key() == "red"
+    assert Accent.Green.key() == "green"
+    assert Accent.Blue.key() == "blue"
+    assert Accent.Red.swatch() == BLOOD_RED
+}
+
+test "all dark and light palettes with red, green, and blue accents satisfy WCAG contrast" {
+    let modes = [ThemeMode.Dark, ThemeMode.Light]
+    let accents = [Accent.Red, Accent.Green, Accent.Blue]
+    for mode in modes {
+        for accent in accents {
+            let p = palette(mode, accent)
+            if accent == .Red {
+                assert p.logo_drop == BLOOD_RED
+            }
+            // Primary and secondary text legibility on app background and cards.
+            assert contrast_ratio(p.text, p.bg) >= 10.0
+            assert contrast_ratio(p.text, p.panel) >= 10.0
+            assert contrast_ratio(p.body, p.panel) >= 6.5
+            assert contrast_ratio(p.muted, p.panel) >= 4.5
+            // Interactive accents, primary CTA button, selected rows, and danger text.
+            assert contrast_ratio(p.accent, p.panel) >= 4.5
+            assert contrast_ratio(p.accent, p.accent_shade) >= 4.0
+            assert contrast_ratio(p.accent_on, p.accent_brand) >= 4.5
+            assert contrast_ratio(p.danger, p.panel) >= 4.5
+            assert contrast_ratio(p.retry, p.panel) >= 4.5
+            // Tooltip contrast.
+            assert contrast_ratio(p.text, p.tip_bg) >= 10.0
+            assert contrast_ratio(p.body, p.tip_bg) >= 6.5
+            assert contrast_ratio(p.accent, p.tip_bg) >= 4.5
+        }
+    }
+    // Dark and light backgrounds are distinctly separated.
+    assert relative_luminance(palette(.Light, .Red).bg) > 0.85
+    assert relative_luminance(palette(.Dark, .Red).bg) < 0.03
+}
+
+test "settings decoding preserves legacy v0.1.x configs and defaults theme and accent" {
+    let legacy = "{\"parallel\":5,\"level\":3,\"out\":\"/games/out\"}"
+    let decoded = decode_prefs(legacy)
+    assert decoded.parallel == 5u64
+    assert decoded.level == 3u64
+    assert decoded.out == "/games/out"
+    assert decoded.theme == "dark"
+    assert decoded.accent == "red"
+
+    let unknown = "{\"parallel\":99,\"level\":0,\"out\":\"\",\"theme\":\"sepia\",\"accent\":\"gold\"}"
+    let clamped = decode_prefs(unknown)
+    assert clamped.parallel == MAX_JOBS
+    assert clamped.level == 1u64
+    assert clamped.theme == "dark"
+    assert clamped.accent == "red"
+
+    let light_blue = "{\"parallel\":4,\"level\":12,\"out\":\"/tmp\",\"theme\":\"light\",\"accent\":\"blue\"}"
+    let parsed = decode_prefs(light_blue)
+    assert parsed.parallel == 4u64
+    assert parsed.level == 12u64
+    assert parsed.theme_mode() == .Light
+    assert parsed.accent_color() == .Blue
+
+    let broken = decode_prefs("{not valid json")
+    assert broken.parallel == 3u64
+    assert broken.level == DEFAULT_LEVEL
+    assert broken.theme_mode() == .Dark
+    assert broken.accent_color() == .Red
+}
+
+test "settings loader falls back to legacy nx-batch path until new config is saved" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfg/nx-batch")?
+        std.sys.write_text(
+            "/cfg/nx-batch/settings.json",
+            "{\"parallel\":6,\"level\":9,\"out\":\"/archive\"}",
+        )?
+        let migrated = load_prefs_with_fallback(
+            "/cfg/blood-nx-batch/settings.json",
+            "/cfg/nx-batch/settings.json",
+        )
+        assert migrated.parallel == 6u64
+        assert migrated.level == 9u64
+        assert migrated.out == "/archive"
+        assert migrated.theme_mode() == .Dark
+        assert migrated.accent_color() == .Red
+
+        let s = State {
+            config: "/cfg/blood-nx-batch/settings.json",
+            prefs: Prefs { parallel: 2u64, level: 15u64, out: "/new", theme: "light", accent: "green" },
+        }
+        save_prefs(s)?
+        let current = load_prefs_with_fallback(
+            "/cfg/blood-nx-batch/settings.json",
+            "/cfg/nx-batch/settings.json",
+        )
+        assert current.parallel == 2u64
+        assert current.level == 15u64
+        assert current.out == "/new"
+        assert current.theme_mode() == .Light
+        assert current.accent_color() == .Green
+    }
+}

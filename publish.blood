@@ -1,0 +1,164 @@
+namespace blood_nx_batch
+
+const LINUX_AT_FDCWD: i64 = -100i64
+const LINUX_RENAME_NOREPLACE: i64 = 1i64
+const DARWIN_RENAME_EXCL: u32 = 4u32
+const WIN_ERROR_FILE_EXISTS: u32 = 80u32
+const WIN_ERROR_ALREADY_EXISTS: u32 = 183u32
+
+@target(os: "linux")
+pub shareable extern service LinuxPublishSys {
+    fn renameat2(
+        nr: i64,
+        ...olddirfd: i64,
+        @ptr oldpath: [u8],
+        newdirfd: i64,
+        @ptr newpath: [u8],
+        flags: i64,
+    ) -> i64 fails { std.os.Errno } = "syscall"
+}
+
+@target(os: "macos")
+pub shareable extern service DarwinPublishSys {
+    fn renamex_np(@ptr from: [u8], @ptr to: [u8], flags: u32) -> i32 fails { std.os.Errno } = "renamex_np"
+}
+
+@target(os: "windows")
+pub shareable extern service WinPublishSys {
+    fn move_file_w(@ptr from: [u16], @ptr to: [u16]) -> i32 = "MoveFileW"
+    fn get_last_error() -> u32 = "GetLastError"
+}
+
+pub shareable service Publisher {
+    fn publish(from: str, to: str) fails { std.sys.IoError }
+}
+
+pub fn utf8_to_utf16_nul(text: str) -> Vec<u16> fails { std.Malformed } {
+    if text.contains("\0") {
+        let at = std.text.find_byte_in(text, 0u64, text.len(), 0u8)
+        fail std.Malformed { at }
+    }
+    let out = Vec.with_capacity<u16>(text.len() + 1u64)
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else {
+            let v = cp - 0x10000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn c_string_bytes(text: str) -> std.bytes.Bytes fails { std.sys.IoError } {
+    if text.is_empty() || text.contains("\0") {
+        fail std.sys.io(.Invalid, text)
+    }
+    let buf = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    buf.push_str(text)
+    buf.push_byte(0u8)
+    buf
+}
+
+priv fn linux_renameat2_nr() -> i64 fails { std.sys.IoError } {
+    match std.os.host_arch_raw() {
+        .Some(.X86_64) => 316i64
+        .Some(.Aarch64) => 276i64
+        _ => fail std.sys.io(.Other { code: std.os.ENOSYS }, "renameat2")
+    }
+}
+
+priv fn map_errno(code: i32, target: str) -> std.sys.IoError {
+    if code == std.os.EEXIST || code == std.os.ENOTEMPTY {
+        std.sys.io(.Exists, target)
+    } else if code == std.os.ENOENT {
+        std.sys.io(.NotFound, target)
+    } else if code == std.os.EACCES || code == std.os.EPERM {
+        std.sys.io(.Denied, target)
+    } else {
+        std.sys.io_of(code, target)
+    }
+}
+
+pub fn publish_native(from: str, to: str)
+    needs { LinuxPublishSys, DarwinPublishSys, WinPublishSys }
+    fails { std.sys.IoError } {
+    if from.is_empty() || to.is_empty() || from.contains("\0") || to.contains("\0") {
+        fail std.sys.io(.Invalid, to)
+    }
+    if std.os.target() is .Linux {
+        let nr = linux_renameat2_nr()?
+        let src = c_string_bytes(from)?
+        let dst = c_string_bytes(to)?
+        loop {
+            try {
+                let _ = LinuxPublishSys.renameat2(
+                    nr,
+                    LINUX_AT_FDCWD,
+                    src.view_of(),
+                    LINUX_AT_FDCWD,
+                    dst.view_of(),
+                    LINUX_RENAME_NOREPLACE,
+                )?
+                return
+            } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR { continue }
+                    fail map_errno(code, to)
+                }
+            }
+        }
+    } else if std.os.target() is .MacOs {
+        let src = c_string_bytes(from)?
+        let dst = c_string_bytes(to)?
+        loop {
+            try {
+                let _ = DarwinPublishSys.renamex_np(src.view_of(), dst.view_of(), DARWIN_RENAME_EXCL)?
+                return
+            } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR { continue }
+                    fail map_errno(code, to)
+                }
+            }
+        }
+    } else if std.os.target() is .Windows {
+        let src = utf8_to_utf16_nul(from) catch {
+            std.Malformed { .. } => fail std.sys.io(.Invalid, from)
+        }
+        let dst = utf8_to_utf16_nul(to) catch {
+            std.Malformed { .. } => fail std.sys.io(.Invalid, to)
+        }
+        if WinPublishSys.move_file_w(src.view_of(), dst.view_of()) != 0i32 {
+            return
+        }
+        let err = WinPublishSys.get_last_error()
+        if err == WIN_ERROR_ALREADY_EXISTS || err == WIN_ERROR_FILE_EXISTS {
+            fail std.sys.io(.Exists, to)
+        }
+        fail std.sys.io(.Denied, to)
+    } else {
+        fail std.sys.io(.Other { code: std.os.ENOSYS }, to)
+    }
+}
+
+pub layer Publisher.Live: Publisher needs { LinuxPublishSys, DarwinPublishSys, WinPublishSys } {
+    fn publish(from: str, to: str) fails { std.sys.IoError } {
+        publish_native(from, to)?
+    }
+}
+
+pub layer Publisher.Fs: Publisher needs { std.sys.Fs } {
+    fn publish(from: str, to: str) fails { std.sys.IoError } {
+        if from.is_empty() || to.is_empty() || from.contains("\0") || to.contains("\0") {
+            fail std.sys.io(.Invalid, to)
+        }
+        if std.sys.Fs.exists(to)? {
+            fail std.sys.io(.Exists, to)
+        }
+        std.sys.Fs.rename(from, to)?
+    }
+}

@@ -1,0 +1,312 @@
+namespace blood_nx_batch
+
+priv layer NoopDesktop: ui.desktop.Host {
+    fn open_files(_opts: ui.desktop.OpenFileOptions) -> Option<Vec<str>> fails { ui.desktop.Error } { .None }
+    fn save_file(_opts: ui.desktop.SaveFileOptions) -> Option<str> fails { ui.desktop.Error } { .None }
+    fn set_dock_badge(_label: Option<str>) fails { ui.desktop.Error } {}
+    fn open_url(_url: str) fails { ui.desktop.Error } {}
+    fn reveal_file(_path: str) fails { ui.desktop.Error } {}
+    fn notify(_note: ui.desktop.Notification) fails { ui.desktop.Error } {}
+    fn dismiss_notification(_identifier: str) fails { ui.desktop.Error } {}
+    fn poll_notification_click() -> Option<str> fails { ui.desktop.Error } { .None }
+    fn clipboard_read_files() -> Vec<str> fails { ui.desktop.Error } { [] }
+    fn clipboard_write_files(_paths: [str]) fails { ui.desktop.Error } {}
+    fn clipboard_read_png() -> Option<Vec<u8>> fails { ui.desktop.Error } { .None }
+    fn clipboard_write_png(_png: [u8]) fails { ui.desktop.Error } {}
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_icon_zero_alloc(mut c: ui.canvas.Ctx, ink: ui.Color) {
+    let glyphs = [
+        Glyph.Layers, Glyph.Card, Glyph.Box, Glyph.Tools, Glyph.Check,
+        Glyph.Folder, Glyph.Add, Glyph.Tray, Glyph.Play, Glyph.Pause,
+        Glyph.Close, Glyph.Compress, Glyph.Restore, Glyph.Convert, Glyph.Split,
+        Glyph.Join, Glyph.File, Glyph.Shield, Glyph.Hash, Glyph.Edit,
+        Glyph.Next, Glyph.Sun, Glyph.Moon, Glyph.Gear,
+    ]
+    for g in glyphs {
+        c.begin()
+        paint(mut c, g, ink)
+    }
+    c.begin()
+    paint_brand_mark(mut c, ink, ink, ink)
+}
+
+test "all vector glyphs and Blood brand icon paint with zero heap allocations" {
+    let c = ui.canvas.Ctx.new(ui.Rect { x: 0.0, y: 0.0, w: 32.0, h: 32.0 }, 0u64)
+    let ink = color(BLOOD_RED)
+    // Warm the canvas backing buffers once, then assert strictly zero heap allocations.
+    c.begin()
+    paint_brand_mark(mut c, ink, ink, ink)
+    assert c.tri_len() > 20u64
+    assert c.len() > 0u64
+    check_icon_zero_alloc(mut c, ink)
+}
+
+test "headless UI renders all 12 theme, accent, and language combinations at full and min sizes" {
+    let modes = [ThemeMode.Dark, ThemeMode.Light]
+    let accents = [Accent.Red, Accent.Green, Accent.Blue]
+    let langs = [Language.English, Language.Chinese]
+    let sizes: Vec<(f32, f32)> = [(1030.0, 800.0), (830.0, 680.0)]
+
+    for lang in langs {
+        let tools = catalog(lang)
+        for mode in modes {
+            for accent in accents {
+                for (w, h) in sizes {
+                    let s = State {
+                        lang,
+                        tools: tools.clone(),
+                        prefs: Prefs {
+                            parallel: 3u64,
+                            level: 18u64,
+                            out: if mode == .Light { "/tmp/output" } else { "" },
+                            theme: mode.key(),
+                            accent: accent.key(),
+                        },
+                        level_help: accent == .Blue,
+                        settings_open: accent == .Green,
+                    }
+                    // Add diverse rows (Running, Waiting, Done, Error, Cancelled) to exercise every row path.
+                    if accent != .Red {
+                        push_row(mut s, Row {
+                            job: Job { id: 1u64, tool: tools[0u64].clone(), inputs: ["/games/alpha.xci"] },
+                            phase: .Running,
+                            percent: 62u64,
+                            bytes: 104857600u64,
+                            elapsed: 1000000000u64,
+                            stage: "Compressing",
+                        })
+                        push_row(mut s, Row {
+                            job: Job { id: 2u64, tool: tools[15u64].clone(), inputs: ["/games/beta.nsp"] },
+                            phase: .Error,
+                            result: "Destination already exists.",
+                        })
+                        push_row(mut s, Row {
+                            job: Job { id: 3u64, tool: tools[10u64].clone(), inputs: ["/games/gamma.nsp"] },
+                            phase: .Done,
+                            percent: 100u64,
+                            result: "/tmp/output/gamma.nsp.parts",
+                        })
+                        push_row(mut s, Row {
+                            job: Job { id: 4u64, tool: tools[3u64].clone(), inputs: ["/games/delta.xci"] },
+                            phase: .Waiting,
+                        })
+                        s.focus = 1u64
+                        s.notice = "Added 4"
+                    }
+                    let scene = ui.Scene.open<Msg>(4096u64, w, h)
+                    let shell = ui.FakeShell {}
+                    let text = ui.OutlineText {}
+                    let _ = scene.step_with(s, mut shell, text, draw)
+                    assert shell.quads > 0u64 && shell.runs > 0u64 && shell.strokes > 0u64
+                }
+            }
+        }
+    }
+}
+
+test "UI controls update theme, accent, steppers, pagination, focus, and persist settings" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, NoopDesktop } {
+            let bus = Bus.open(.English)
+            defer Bus.release(move bus)
+            let s = State {
+                lang: .English,
+                tools: catalog(.English),
+                config: "/cfg/blood-nx-batch/settings.json",
+                cpu: 16u64,
+            }
+            let scene = ui.Scene.open<Msg>(256u64, 1030.0, 800.0)
+
+            // Toggle dark -> light -> dark and verify SetTheme + SetLanguage + SetAccent persistence.
+            let cmds1 = ui.dispatch_prepare(mut scene)
+            update(mut s, .SetTheme { mode: .Light }, mut cmds1, bus)
+            assert s.prefs.theme_mode() == .Light
+            assert load_prefs(s.config).theme_mode() == .Light
+
+            let cmds2 = ui.dispatch_prepare(mut scene)
+            update(mut s, .SetAccent { accent: .Green }, mut cmds2, bus)
+            assert s.prefs.accent_color() == .Green
+            assert load_prefs(s.config).accent_color() == .Green
+
+            let cmds3 = ui.dispatch_prepare(mut scene)
+            update(mut s, .SetAccent { accent: .Blue }, mut cmds3, bus)
+            assert s.prefs.accent_color() == .Blue
+            assert load_prefs(s.config).accent_color() == .Blue
+
+            let cmds4 = ui.dispatch_prepare(mut scene)
+            update(mut s, .ToggleTheme, mut cmds4, bus)
+            assert s.prefs.theme_mode() == .Dark
+            assert load_prefs(s.config).theme_mode() == .Dark
+
+            let cmds5 = ui.dispatch_prepare(mut scene)
+            update(mut s, .SetLanguage { pref: .Chinese }, mut cmds5, bus)
+            assert s.lang == .Chinese && bus.language() == .Chinese
+            assert s.tools[3u64].title == "拆分 XCI 分卷"
+            assert load_prefs(s.config).lang_pref() == .Chinese
+
+            let cmds6 = ui.dispatch_prepare(mut scene)
+            update(mut s, .SetLanguage { pref: .System }, mut cmds6, bus)
+            assert s.lang == .English && bus.language() == .English
+            assert s.tools[3u64].title == "Split XCI"
+            assert load_prefs(s.config).lang_pref() == .System
+
+            // Gear settings popover toggle, stays open across theme/color/lang changes, closes on backdrop/other click.
+            let c_open = ui.dispatch_prepare(mut scene)
+            update(mut s, .ToggleSettings, mut c_open, bus)
+            assert s.settings_open
+            let c_stay = ui.dispatch_prepare(mut scene)
+            update(mut s, .SetAccent { accent: .Red }, mut c_stay, bus)
+            assert s.settings_open
+            let c_close = ui.dispatch_prepare(mut scene)
+            update(mut s, .CloseSettings, mut c_close, bus)
+            assert !s.settings_open
+            let c_open2 = ui.dispatch_prepare(mut scene)
+            update(mut s, .ToggleSettings, mut c_open2, bus)
+            assert s.settings_open
+            let c_dismiss = ui.dispatch_prepare(mut scene)
+            update(mut s, .Select { index: 2u64 }, mut c_dismiss, bus)
+            assert !s.settings_open && s.selected == 2u64
+
+            // Steppers respect min/max bounds.
+            for _i in 0u64..25u64 {
+                let c = ui.dispatch_prepare(mut scene)
+                update(mut s, .Adjust { parallel: true, up: true }, mut c, bus)
+            }
+            assert s.prefs.parallel == MAX_JOBS
+            for _i in 0u64..25u64 {
+                let c = ui.dispatch_prepare(mut scene)
+                update(mut s, .Adjust { parallel: true, up: false }, mut c, bus)
+            }
+            assert s.prefs.parallel == 1u64
+
+            for _i in 0u64..25u64 {
+                let c = ui.dispatch_prepare(mut scene)
+                update(mut s, .Adjust { parallel: false, up: true }, mut c, bus)
+            }
+            assert s.prefs.level == MAX_LEVEL
+            for _i in 0u64..25u64 {
+                let c = ui.dispatch_prepare(mut scene)
+                update(mut s, .Adjust { parallel: false, up: false }, mut c, bus)
+            }
+            assert s.prefs.level == 1u64
+
+            // Start on empty queue sets guidance notice; Help toggles tooltip.
+            let c_start = ui.dispatch_prepare(mut scene)
+            update(mut s, .Start, mut c_start, bus)
+            assert !s.running && !s.notice.is_empty()
+
+            let c_help = ui.dispatch_prepare(mut scene)
+            update(mut s, .Help, mut c_help, bus)
+            assert s.level_help
+            let c_hide = ui.dispatch_prepare(mut scene)
+            update(mut s, .HideHelp, mut c_hide, bus)
+            assert !s.level_help
+
+            // Pagination across > PAGE_SIZE rows and Show toggle.
+            let batch = Vec.new<Job>()
+            for i in 0u64..(PAGE_SIZE + 5u64) {
+                batch.push(Job { id: 0u64, tool: s.tools[0u64].clone(), inputs: ["file-$i.xci"] })
+            }
+            enqueue(mut s, move batch, "")
+            assert s.page == 1u64
+            let c_prev = ui.dispatch_prepare(mut scene)
+            update(mut s, .Page { next: false }, mut c_prev, bus)
+            assert s.page == 0u64
+            let c_next = ui.dispatch_prepare(mut scene)
+            update(mut s, .Page { next: true }, mut c_next, bus)
+            assert s.page == 1u64
+
+            let c_show = ui.dispatch_prepare(mut scene)
+            update(mut s, .Show { id: 3u64 }, mut c_show, bus)
+            assert s.focus == 3u64
+            let c_unshow = ui.dispatch_prepare(mut scene)
+            update(mut s, .Show { id: 3u64 }, mut c_unshow, bus)
+            assert s.focus == 0u64
+        }
+    }
+}
+
+test "real pointer clicks open the gear popover, toggle theme/color/language, and dismiss on backdrop" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, NoopDesktop } {
+            let bus = Bus.open(.English)
+            defer Bus.release(move bus)
+            let s = State {
+                lang: .English,
+                system_lang: .English,
+                tools: catalog(.English),
+                config: "/cfg/blood-nx-batch/settings.json",
+                cpu: 8u64,
+            }
+            let scene = ui.Scene.open<Msg>(4096u64, 1030.0, 800.0)
+            let shell = ui.FakeShell {}
+            let text = ui.OutlineText {}
+            let _ = scene.step_with(s, mut shell, text, draw)
+
+            // 1. Click the gear icon (top-right inside pad 24: x ~= 990, y ~= 38).
+            scene.input_with(mut s, .Down { x: 990.0, y: 38.0 }, draw) { mut st, move msg, move cmds =>
+                update(mut st, move msg, mut cmds, bus)
+                cmds
+            }
+            scene.input_with(mut s, .Up { x: 990.0, y: 38.0 }, draw) { mut st, move msg, move cmds =>
+                update(mut st, move msg, mut cmds, bus)
+                cmds
+            }
+            let _ = scene.step_with(s, mut shell, text, draw)
+            assert s.settings_open
+
+            // 2. Click Light chip inside popover (right half of appearance row: x ~= 925, y ~= 112).
+            scene.input_with(mut s, .Down { x: 925.0, y: 112.0 }, draw) { mut st, move msg, move cmds =>
+                update(mut st, move msg, mut cmds, bus)
+                cmds
+            }
+            scene.input_with(mut s, .Up { x: 925.0, y: 112.0 }, draw) { mut st, move msg, move cmds =>
+                update(mut st, move msg, mut cmds, bus)
+                cmds
+            }
+            let _ = scene.step_with(s, mut shell, text, draw)
+            assert s.prefs.theme_mode() == .Light
+            assert s.settings_open
+
+            // 3. Click Green chip inside popover (middle of 3 chips: x ~= 868, y ~= 175).
+            scene.input_with(mut s, .Down { x: 868.0, y: 175.0 }, draw) { mut st, move msg, move cmds =>
+                update(mut st, move msg, mut cmds, bus)
+                cmds
+            }
+            scene.input_with(mut s, .Up { x: 868.0, y: 175.0 }, draw) { mut st, move msg, move cmds =>
+                update(mut st, move msg, mut cmds, bus)
+                cmds
+            }
+            let _ = scene.step_with(s, mut shell, text, draw)
+            assert s.prefs.accent_color() == .Green
+            assert s.settings_open
+
+            // 4. Click 中文 chip inside popover (rightmost of 3 chips: x ~= 945, y ~= 236).
+            scene.input_with(mut s, .Down { x: 945.0, y: 236.0 }, draw) { mut st, move msg, move cmds =>
+                update(mut st, move msg, mut cmds, bus)
+                cmds
+            }
+            scene.input_with(mut s, .Up { x: 945.0, y: 236.0 }, draw) { mut st, move msg, move cmds =>
+                update(mut st, move msg, mut cmds, bus)
+                cmds
+            }
+            let _ = scene.step_with(s, mut shell, text, draw)
+            assert s.lang == .Chinese
+            assert s.settings_open
+
+            // 5. Click outside the popover on the backdrop -> popover closes cleanly.
+            scene.input_with(mut s, .Down { x: 180.0, y: 400.0 }, draw) { mut st, move msg, move cmds =>
+                update(mut st, move msg, mut cmds, bus)
+                cmds
+            }
+            scene.input_with(mut s, .Up { x: 180.0, y: 400.0 }, draw) { mut st, move msg, move cmds =>
+                update(mut st, move msg, mut cmds, bus)
+                cmds
+            }
+            let _ = scene.step_with(s, mut shell, text, draw)
+            assert !s.settings_open
+        }
+    }
+}

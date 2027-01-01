@@ -1,0 +1,282 @@
+namespace blood_nx_batch
+
+fn build_hfs0(entries: Vec<(str, Vec<u8>)>) -> std.bytes.Bytes {
+    let name_table = std.bytes.Bytes.new()
+    let name_offsets = Vec.with_capacity<u32>(entries.len())
+    for (name, _data) in entries {
+        name_offsets.push(name_table.len().to_u32())
+        name_table.push_str(name)
+        name_table.push_byte(0u8)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("HFS0")
+    out.push_u32_le(entries.len().to_u32())
+    out.push_u32_le(name_table.len().to_u32())
+    out.push_u32_le(0u32)
+    let rel = 0u64
+    for i in 0u64..entries.len() {
+        let len = entries[i].1.len()
+        out.push_u64_le(rel)
+        out.push_u64_le(len)
+        out.push_u32_le(name_offsets[i])
+        out.push_bytes(Vec.filled<u8>(44u64, 0u8))
+        rel += len
+    }
+    out.push_bytes(name_table.view_of())
+    for (_name, data) in entries {
+        out.push_bytes(data.view_of())
+    }
+    out
+}
+
+fn build_xci(root_hfs: [u8]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(Vec.filled<u8>(256u64, 0u8))
+    bytes.push_str("HEAD")
+    bytes.push_bytes(Vec.filled<u8>(44u64, 0u8))
+    bytes.push_u64_le(512u64)
+    bytes.push_bytes(Vec.filled<u8>(200u64, 0u8))
+    bytes.push_bytes(root_hfs)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+test "split and join handle multi-digit part counts, exact multiples, and single-part files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let bus = Bus.open(.English)
+        defer Bus.release(move bus)
+        let split_tool = catalog(.English)[10u64].clone()
+        let join_tool = catalog(.English)[11u64].clone()
+        std.sys.Fs.make_dir_all("/work")?
+
+        let cases: Vec<(str, u64, u64)> = [
+            ("tiny.nsp", 1u64, 16u64),
+            ("exact.nsp", 64u64, 16u64),
+            ("twelve.nsp", 123u64, 10u64),
+        ]
+        for (name, size, part_size) in cases {
+            let payload = Vec.with_capacity<u8>(size)
+            for i in 0u64..size { payload.push(((i * 37u64 + 13u64) % 251u64).to_u8()) }
+            let src_path = "/work/$name"
+            std.sys.Fs.write(src_path, payload)?
+
+            let stage = "/work/split-$name"
+            std.sys.Fs.make_dir_all(stage)?
+            let sj = Job {
+                id: 1u64,
+                tool: split_tool.clone(),
+                inputs: [src_path],
+                part_size,
+            }
+            split_file(sj, stage, bus)?
+
+            let parts_dir = "$stage/$name.parts"
+            assert std.sys.Fs.exists("$parts_dir/$MANIFEST_NAME")?
+
+            let restored = "/work/join-$name"
+            std.sys.Fs.make_dir_all(restored)?
+            let jj = Job {
+                id: 2u64,
+                tool: join_tool.clone(),
+                inputs: ["$parts_dir/00"],
+            }
+            join_files(jj, restored, bus)?
+            let got = std.sys.Fs.read("$restored/$name")?
+            assert got == payload
+        }
+    }
+}
+
+test "join supports legacy .nx-batch.json manifests and detects missing final part" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let bus = Bus.open(.English)
+        defer Bus.release(move bus)
+        let join_tool = catalog(.English)[11u64].clone()
+        std.sys.Fs.make_dir_all("/legacy/game.nsp.parts")?
+        std.sys.Fs.write("/legacy/game.nsp.parts/00", [1u8, 2u8, 3u8, 4u8])?
+        std.sys.Fs.write("/legacy/game.nsp.parts/01", [5u8, 6u8])?
+        std.sys.write_text(
+            "/legacy/game.nsp.parts/$LEGACY_MANIFEST_NAME",
+            std.json.encode(Parts { size: 6u64, part: 4u64, count: 2u64 }),
+        )?
+        std.sys.Fs.make_dir_all("/out_ok")?
+        let j = Job { id: 1u64, tool: move join_tool, inputs: ["/legacy/game.nsp.parts/00"] }
+        join_files(j, "/out_ok", bus)?
+        assert std.sys.Fs.read("/out_ok/game.nsp")? == [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+
+        // Remove the final part and confirm manifest catches the truncation.
+        std.sys.Fs.remove("/legacy/game.nsp.parts/01")?
+        std.sys.Fs.make_dir_all("/out_bad")?
+        let failed = try {
+            join_files(j, "/out_bad", bus)?
+            false
+        } catch {
+            Problem { .. } => true
+            std.sys.IoError { .. } | Halt {} => false
+        }
+        assert failed
+    }
+}
+
+test "split rejects empty files and out-of-range part sizes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let bus = Bus.open(.English)
+        defer Bus.release(move bus)
+        let split_tool = catalog(.English)[3u64].clone()
+        std.sys.Fs.make_dir_all("/bad")?
+        std.sys.write_text("/bad/empty.xci", "")?
+        std.sys.write_text("/bad/ok.xci", "abcd")?
+
+        let cases = [
+            Job { id: 1u64, tool: split_tool.clone(), inputs: ["/bad/empty.xci"], part_size: 4u64 },
+            Job { id: 2u64, tool: split_tool.clone(), inputs: ["/bad/ok.xci"], part_size: 0u64 },
+            Job { id: 3u64, tool: split_tool.clone(), inputs: ["/bad/ok.xci"], part_size: FAT32_PART + 1u64 },
+        ]
+        for j in cases {
+            let rejected = try {
+                split_file(j, "/bad", bus)?
+                false
+            } catch {
+                Problem { .. } => true
+                std.sys.IoError { .. } | Halt {} => false
+            }
+            assert rejected
+        }
+    }
+}
+
+test "digest computes standard SHA-256 test vectors" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let bus = Bus.open(.English)
+        defer Bus.release(move bus)
+        let sha_tool = catalog(.English)[15u64].clone()
+        std.sys.Fs.make_dir_all("/sha/out")?
+        std.sys.write_text("/sha/empty.bin", "")?
+        std.sys.write_text("/sha/abc.bin", "abc")?
+
+        digest(Job { id: 1u64, tool: sha_tool.clone(), inputs: ["/sha/empty.bin"] }, "/sha/out", bus)?
+        digest(Job { id: 2u64, tool: sha_tool.clone(), inputs: ["/sha/abc.bin"] }, "/sha/out", bus)?
+        assert std.sys.Fs.read_text("/sha/out/empty.bin.sha256")?
+            == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  empty.bin\n"
+        assert std.sys.Fs.read_text("/sha/out/abc.bin.sha256")?
+            == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  abc.bin\n"
+    }
+}
+
+test "IPS patching handles normal records, multi-chunk RLE > 4096 bytes, EOF truncation, and corruption" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let bus = Bus.open(.English)
+        defer Bus.release(move bus)
+        let ips_tool = catalog(.English)[16u64].clone()
+        std.sys.Fs.make_dir_all("/ips/out")?
+        std.sys.Fs.write("/ips/base.bin", Vec.filled<u8>(10000u64, 65u8))?
+
+        // Patch: write "ZZ" at offset 2, RLE 5000 bytes of 'Q' at offset 100, truncate to 6000 bytes.
+        let p = std.bytes.Bytes.new()
+        p.push_str("PATCH")
+        p.push_u24_be(2u32)
+        p.push_u16_be(2u16)
+        p.push_str("ZZ")
+        p.push_u24_be(100u32)
+        p.push_u16_be(0u16)
+        p.push_u16_be(5000u16)
+        p.push_byte(81u8)
+        p.push_str("EOF")
+        p.push_u24_be(6000u32)
+        std.sys.Fs.write("/ips/big.ips", std.bytes.Bytes.into_vec(move p))?
+
+        let j = Job { id: 1u64, tool: ips_tool.clone(), inputs: ["/ips/base.bin"], patch: "/ips/big.ips" }
+        patch_file(j, "/ips/out", bus)?
+        let out = std.sys.Fs.read("/ips/out/patched-base.bin")?
+        assert out.len() == 6000u64
+        assert out[0u64] == 65u8 && out[2u64] == 90u8 && out[3u64] == 90u8 && out[4u64] == 65u8
+        assert out[99u64] == 65u8 && out[100u64] == 81u8 && out[5099u64] == 81u8 && out[5100u64] == 65u8
+        // Original untouched.
+        assert std.sys.Fs.read("/ips/base.bin")?.len() == 10000u64
+
+        // Invalid patches must all fail cleanly with Problem.
+        let bad_patches: Vec<Vec<u8>> = [
+            std.bytes.of_str("NOTPATCH"),
+            std.bytes.of_str("PATCH"),
+            std.bytes.of_str("PATCH\0\0\x01\0"),
+            std.bytes.of_str("PATCH\0\0\x01\0\0\0\0\x41EOF"),
+            std.bytes.of_str("PATCH\0\0\x01\0\x05ABEOF"),
+            std.bytes.of_str("PATCHEOFextra"),
+        ]
+        for idx in 0u64..bad_patches.len() {
+            let ppath = "/ips/bad-$idx.ips"
+            let odir = "/ips/bad-out-$idx"
+            std.sys.Fs.make_dir_all(odir)?
+            std.sys.Fs.write(ppath, bad_patches[idx])?
+            let bj = Job { id: 10u64 + idx, tool: ips_tool.clone(), inputs: ["/ips/base.bin"], patch: ppath }
+            let failed = try {
+                patch_file(bj, odir, bus)?
+                false
+            } catch {
+                Problem { .. } => true
+                std.sys.IoError { .. } | Halt {} => false
+            }
+            assert failed
+        }
+    }
+}
+
+test "HFS0 firmware extraction validates structure, multi-file partitions, and entry name safety" {
+    assert safe_entry_name("0100000000000800.nca")
+    assert !safe_entry_name("")
+    assert !safe_entry_name(".")
+    assert !safe_entry_name("..")
+    assert !safe_entry_name("../escape")
+    assert !safe_entry_name("sub/file")
+    assert !safe_entry_name("sub\\file")
+    assert !safe_entry_name("C:drive")
+    assert !safe_entry_name("trailing.")
+    assert !safe_entry_name("trailing ")
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let bus = Bus.open(.English)
+        defer Bus.release(move bus)
+        let fw_tool = catalog(.English)[6u64].clone()
+        std.sys.Fs.make_dir_all("/fw/out")?
+
+        let update_hfs = build_hfs0([
+            ("a.nca", std.bytes.of_str("alpha firmware")),
+            ("empty.dat", []),
+            ("b.nca", std.bytes.of_str("beta firmware")),
+        ])
+        let root_hfs = build_hfs0([
+            ("normal", std.bytes.of_str("ignored")),
+            ("update", std.bytes.Bytes.into_vec(move update_hfs)),
+        ])
+        std.sys.Fs.write("/fw/cart.xci", build_xci(root_hfs.view_of()))?
+        firmware(Job { id: 1u64, tool: fw_tool.clone(), inputs: ["/fw/cart.xci"] }, "/fw/out", bus)?
+        assert std.sys.Fs.read_text("/fw/out/cart-update/a.nca")? == "alpha firmware"
+        assert std.sys.Fs.read("/fw/out/cart-update/empty.dat")?.is_empty()
+        assert std.sys.Fs.read_text("/fw/out/cart-update/b.nca")? == "beta firmware"
+
+        // Missing update partition fails cleanly.
+        let no_upd = build_hfs0([("secure", std.bytes.of_str("x"))])
+        std.sys.Fs.write("/fw/no-upd.xci", build_xci(no_upd.view_of()))?
+        let missing_failed = try {
+            firmware(Job { id: 2u64, tool: fw_tool.clone(), inputs: ["/fw/no-upd.xci"] }, "/fw/out", bus)?
+            false
+        } catch {
+            Problem { .. } => true
+            std.sys.IoError { .. } | Halt {} => false
+        }
+        assert missing_failed
+
+        // Path traversal in update entry fails cleanly.
+        let bad_upd = build_hfs0([("../pwn", std.bytes.of_str("bad"))])
+        let bad_root = build_hfs0([("update", std.bytes.Bytes.into_vec(move bad_upd))])
+        std.sys.Fs.write("/fw/evil.xci", build_xci(bad_root.view_of()))?
+        std.sys.Fs.make_dir_all("/fw/evil-out")?
+        let evil_failed = try {
+            firmware(Job { id: 3u64, tool: fw_tool, inputs: ["/fw/evil.xci"] }, "/fw/evil-out", bus)?
+            false
+        } catch {
+            Problem { .. } => true
+            std.sys.IoError { .. } | Halt {} => false
+        }
+        assert evil_failed
+    }
+}

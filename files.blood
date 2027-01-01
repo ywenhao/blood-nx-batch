@@ -1,6 +1,11 @@
-namespace nxbatch
+namespace blood_nx_batch
+
+pub const IO_BUF_SIZE: u64 = 4194304u64
+pub const MANIFEST_NAME: str = ".blood-nx-batch.json"
+pub const LEGACY_MANIFEST_NAME: str = ".nx-batch.json"
 
 pub struct Problem { en: str, zh: str }
+
 @derive(Copy)
 pub struct Halt {}
 
@@ -21,9 +26,9 @@ pub fn advance(mut m: Meter, bus: Bus, n: u64, label: str)
     guard(bus, m.id)?
     m.done += n
     let now = std.sys.Clock.now()
-    if m.done < m.total && now >= m.last && now - m.last < 100000000 { return }
+    if m.done < m.total && now >= m.last && now - m.last < 100000000u64 { return }
     m.last = now
-    let percent = if m.total == 0 { 0u64 } else {
+    let percent = if m.total == 0u64 { 0u64 } else {
         (m.done.to_f64() * 100.0 / m.total.to_f64()).to_u64()
     }
     send_event(bus, .Progress { id: m.id, percent, bytes: m.done, stage: label.clone() })
@@ -44,15 +49,21 @@ pub fn io_detail(e: std.sys.IoError, lang: Language) -> str {
 
 // The read buffer is reused for every block. Short reads and truncated sources
 // are handled independently from an ordinary end-of-file.
-pub fn transfer(src: std.os.Fd, dst: std.os.Fd, count: u64, mut buf: std.bytes.Bytes,
-    mut m: Meter, bus: Bus, label: str)
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
+pub fn transfer(
+    src: std.os.Fd,
+    dst: std.os.Fd,
+    count: u64,
+    mut buf: std.bytes.Bytes,
+    mut m: Meter,
+    bus: Bus,
+    label: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
     let left = count
-    while left > 0 {
+    while left > 0u64 {
         guard(bus, m.id)?
         buf.clear()
-        let n = std.sys.Fs.read_some_max(src, mut buf, std.num.min(left, 4194304u64))?
-        if n == 0 { fail Problem { en: "The source file was truncated.", zh: "源文件已截断" } }
+        let n = std.sys.Fs.read_some_max(src, mut buf, std.num.min(left, IO_BUF_SIZE))?
+        if n == 0u64 { fail Problem { en: "The source file was truncated.", zh: "源文件已截断" } }
         std.sys.Fs.write_all(dst, buf.view_of())?
         left -= n
         advance(mut m, bus, n, label)?
@@ -60,7 +71,17 @@ pub fn transfer(src: std.os.Fd, dst: std.os.Fd, count: u64, mut buf: std.bytes.B
 }
 
 fn number(i: u64) -> str {
-    if i < 10 { "0$i" } else { "$i" }
+    if i < 10u64 { "0$i" } else { "$i" }
+}
+
+fn decimal_digits(n: u64) -> u64 {
+    let v = n
+    let digits = 1u64
+    while v >= 10u64 {
+        v /= 10u64
+        digits += 1u64
+    }
+    digits
 }
 
 @derive(std.Json, Copy)
@@ -72,31 +93,32 @@ pub struct Parts {
 
 pub fn split_file(j: Job, dir: str, bus: Bus)
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
-    let input = j.inputs[0]
+    let input = j.inputs[0u64]
     let src = std.sys.Fs.open(input, .Read)?
     defer std.sys.Fs.close_quiet(move src)
     let size = std.sys.Fs.stat_fd(src)?.len
-    if size == 0 || j.part_size == 0 || j.part_size > FAT32_PART {
+    if size == 0u64 || j.part_size == 0u64 || j.part_size > FAT32_PART {
         fail Problem { en: "The file is empty or the part size is invalid.", zh: "文件为空或分卷大小无效" }
     }
     let folder = join(dir, "${base(input)}.parts")
-    std.sys.Fs.create_dir_mode(folder, 493)?
+    std.sys.Fs.create_dir_mode(folder, 493u32)?
     let m = Meter { id: j.id, total: size }
-    let buf = std.bytes.Bytes.with_capacity(4194304)
-    let count = (size - 1) / j.part_size + 1
-    for i in 0..count {
+    let buf = std.bytes.Bytes.with_capacity(IO_BUF_SIZE)
+    let count = (size - 1u64) / j.part_size + 1u64
+    let stage = bus.language().text("Splitting", "拆分中")
+    for i in 0u64..count {
         let path = join(folder, number(i))
         let dst = std.sys.Fs.open(path, .CreateNew)?
         defer std.sys.Fs.close_quiet(move dst)
         let bytes = std.num.min(j.part_size, size - m.done)
-        transfer(src, dst, bytes, mut buf, mut m, bus, bus.lang.text("Splitting", "拆分中"))?
+        transfer(src, dst, bytes, mut buf, mut m, bus, stage)?
         std.sys.Fs.sync(dst, .Ordered)?
     }
     if std.sys.Fs.stat_fd(src)?.len != size {
         fail Problem { en: "The source file size changed during splitting.", zh: "拆分时源文件大小发生变化" }
     }
     let info = Parts { size, part: j.part_size, count }
-    std.sys.write_text(join(folder, ".nx-batch.json"), std.json.encode(info))?
+    std.sys.write_text(join(folder, MANIFEST_NAME), std.json.encode(info))?
 }
 
 pub fn join_name(first: str, dest: str) -> str {
@@ -113,9 +135,10 @@ pub fn join_name(first: str, dest: str) -> str {
 
 fn numbered(name: str, prefix: str) -> Option<u64> {
     if !name.starts_with(prefix) || name.len() == prefix.len() { return .None }
-    let tail = name[prefix.len()..name.len()]
-    for i in 0..tail.len() {
-        if !std.text.is_ascii_digit(tail.byte(i)) { return .None }
+    let tail: view str = name[prefix.len()..name.len()]
+    let bytes: [u8] = tail
+    for i in 0u64..bytes.len {
+        if !std.text.is_ascii_digit(bytes[i]) { return .None }
     }
     let n = std.num.parse_u64(tail) ?? return .None
     .Some(n)
@@ -125,10 +148,12 @@ fn volumes(first: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError,
     let dir = parent(first)
     let file = base(first)
     let prefix_len = file.len()
-    while prefix_len > 0 && std.text.is_ascii_digit(file.byte(prefix_len - 1)) { prefix_len -= 1 }
+    while prefix_len > 0u64 && std.text.is_ascii_digit(file.byte(prefix_len - 1u64)) {
+        prefix_len -= 1u64
+    }
     // Keep the title case-sensitive. Only the format suffix may vary between
     // parts (for example, game.xc0 followed by game.XC1).
-    let title = if prefix_len == 0 { "" }
+    let title = if prefix_len == 0u64 { "" }
         else if suffix(file) == "xc0" || suffix(file) == "ns0" { stem(file) }
         else { stem(stem(file)) }
     let prefix = std.text.ascii_lower_str(file[title.len()..prefix_len].clone())
@@ -139,7 +164,7 @@ fn volumes(first: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError,
         if !entry.name.starts_with(title) { continue }
         let part = std.text.ascii_lower_str(entry.name[title.len()..entry.name.len()].clone())
         let .Some(n) = numbered(part, prefix) else { continue }
-        if part.len() - prefix.len() != std.num.max(width, "$n".len()) {
+        if part.len() - prefix.len() != std.num.max(width, decimal_digits(n)) {
             fail Problem { en: "Inconsistent part numbering.", zh: "分卷编号格式不一致" }
         }
         if !(entry.kind is .File) || found.contains(n) {
@@ -147,58 +172,70 @@ fn volumes(first: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError,
         }
         found.insert(n, join(dir, entry.name))
     }
-    let paths = Vec.new<str>()
-    for i in 0..found.len() {
+    let paths = Vec.with_capacity<str>(found.len())
+    for i in 0u64..found.len() {
         let .Some(path) = found.get_cloned(i + offset) else {
             fail Problem { en: "Missing part ${i + offset}.", zh: "缺少分卷 ${i + offset}" }
         }
         paths.push(move path)
     }
-    if paths.is_empty() || paths[0] != first {
+    if paths.is_empty() || paths[0u64] != first {
         fail Problem { en: "Select the first part.", zh: "请选择第一卷" }
     }
     paths
 }
 
+priv fn find_manifest(dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let primary = join(dir, MANIFEST_NAME)
+    if std.sys.Fs.exists(primary)? { return .Some(primary) }
+    let legacy = join(dir, LEGACY_MANIFEST_NAME)
+    if std.sys.Fs.exists(legacy)? { return .Some(legacy) }
+    .None
+}
+
 pub fn join_files(j: Job, dir: str, bus: Bus)
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
-    let first = j.inputs[0]
+    let first = j.inputs[0u64]
     let files = volumes(first)?
-    let lengths = Vec.new<u64>()
+    let lengths = Vec.with_capacity<u64>(files.len())
     let total = 0u64
     for path in files {
         let size = std.sys.Fs.stat(path)?.len
-        if size == 0 || size > std.u64.MAX - total { fail Problem { en: "Invalid part size.", zh: "分卷大小异常" } }
+        if size == 0u64 || size > std.u64.MAX - total {
+            fail Problem { en: "Invalid part size.", zh: "分卷大小异常" }
+        }
         total += size
         lengths.push(size)
     }
-    let manifest = join(parent(first), ".nx-batch.json")
-    if std.sys.Fs.exists(manifest)? && base(first) == "00" {
-        let info = std.sys.Fs.lstat(manifest)?
-        if !(info.kind is .File) || info.len > 4096 {
-            fail Problem { en: "Invalid parts manifest.", zh: "分卷清单无效" }
-        }
-        let text = std.sys.Fs.read_text(manifest) ?? ""
-        let meta = std.json.decode<Parts>(text) ??
-            fail Problem { en: "The parts manifest is corrupt.", zh: "分卷清单已损坏" }
-        if files.len() != meta.count || total != meta.size || lengths[0] > meta.part ||
-            (files.len() > 1 && lengths[0] != meta.part) {
-            fail Problem { en: "Missing parts or sizes that differ from the manifest.", zh: "分卷缺失或大小与清单不符" }
+    if base(first) == "00" {
+        if find_manifest(parent(first))? is .Some(manifest) {
+            let info = std.sys.Fs.lstat(manifest)?
+            if !(info.kind is .File) || info.len > 4096u64 {
+                fail Problem { en: "Invalid parts manifest.", zh: "分卷清单无效" }
+            }
+            let text = std.sys.Fs.read_text(manifest) ?? ""
+            let meta = std.json.decode<Parts>(text) ??
+                fail Problem { en: "The parts manifest is corrupt.", zh: "分卷清单已损坏" }
+            if files.len() != meta.count || total != meta.size || lengths[0u64] > meta.part ||
+                (files.len() > 1u64 && lengths[0u64] != meta.part) {
+                fail Problem { en: "Missing parts or sizes that differ from the manifest.", zh: "分卷缺失或大小与清单不符" }
+            }
         }
     }
-    for i in 0..lengths.len() {
-        if lengths[i] > lengths[0] || (i + 1 < lengths.len() && lengths[i] != lengths[0]) {
+    for i in 0u64..lengths.len() {
+        if lengths[i] > lengths[0u64] || (i + 1u64 < lengths.len() && lengths[i] != lengths[0u64]) {
             fail Problem { en: "Invalid size for part ${i}.", zh: "分卷 ${i} 大小异常" }
         }
     }
     let dst = std.sys.Fs.open(join(dir, join_name(first, j.tool.dest)), .CreateNew)?
     defer std.sys.Fs.close_quiet(move dst)
     let m = Meter { id: j.id, total }
-    let buf = std.bytes.Bytes.with_capacity(4194304)
-    for i in 0..files.len() {
+    let buf = std.bytes.Bytes.with_capacity(IO_BUF_SIZE)
+    let stage = bus.language().text("Joining", "合并中")
+    for i in 0u64..files.len() {
         let src = std.sys.Fs.open(files[i], .Read)?
         defer std.sys.Fs.close_quiet(move src)
-        transfer(src, dst, lengths[i], mut buf, mut m, bus, bus.lang.text("Joining", "合并中"))?
+        transfer(src, dst, lengths[i], mut buf, mut m, bus, stage)?
         if std.sys.Fs.stat_fd(src)?.len != lengths[i] {
             fail Problem { en: "A part changed size during joining.", zh: "合并时分卷大小发生变化" }
         }
@@ -208,21 +245,24 @@ pub fn join_files(j: Job, dir: str, bus: Bus)
 
 pub fn digest(j: Job, dir: str, bus: Bus)
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Halt } {
-    let source = j.inputs[0]
+    let source = j.inputs[0u64]
     let src = std.sys.Fs.open(source, .Read)?
     defer std.sys.Fs.close_quiet(move src)
     let m = Meter { id: j.id, total: std.sys.Fs.stat_fd(src)?.len }
-    let buf = std.bytes.Bytes.with_capacity(4194304)
+    let buf = std.bytes.Bytes.with_capacity(IO_BUF_SIZE)
     let h = std.crypto.Sha256.new()
+    let stage = bus.language().text("Hashing", "校验中")
     loop {
         guard(bus, j.id)?
         buf.clear()
-        let n = std.sys.Fs.read_some(src, mut buf)?
-        if n == 0 { break }
+        let n = std.sys.Fs.read_some_max(src, mut buf, IO_BUF_SIZE)?
+        if n == 0u64 { break }
         h.update(buf.view_of())
-        advance(mut m, bus, n, bus.lang.text("Hashing", "校验中"))?
+        advance(mut m, bus, n, stage)?
     }
-    if m.done != m.total { fail Problem { en: "The file size changed during hashing.", zh: "校验时文件大小发生变化" } }
+    if m.done != m.total {
+        fail Problem { en: "The file size changed during hashing.", zh: "校验时文件大小发生变化" }
+    }
     let sum = std.enc.hex_str(h.finish())
     let name = base(source)
     if name.contains("\n") || name.contains("\r") {

@@ -1,0 +1,239 @@
+namespace blood_nx_batch
+
+test "UTF-8 to UTF-16 NUL encoding handles ASCII, CJK, astral planes, and rejects embedded NUL" {
+    let ascii = utf8_to_utf16_nul("C:\\NX\\a.nsp")?
+    assert ascii.len() == 12u64
+    assert ascii[0u64] == 67u16 && ascii[11u64] == 0u16
+
+    // "中" = U+4E2D, "🚀" = U+1F680 -> surrogate pair (0xD83D, 0xDE80).
+    let mixed = utf8_to_utf16_nul("中🚀")?
+    assert mixed.len() == 4u64
+    assert mixed[0u64] == 0x4E2Du16
+    assert mixed[1u64] == 0xD83Du16
+    assert mixed[2u64] == 0xDE80u16
+    assert mixed[3u64] == 0u16
+
+    let nul_err = try {
+        let _ = utf8_to_utf16_nul("bad\0path")?
+        false
+    } catch {
+        std.Malformed { .. } => true
+    }
+    assert nul_err
+}
+
+test "native Publisher.Live publishes files and directories exclusively without overwriting" {
+    provide { std.sys.Host, LinuxPublishSys, DarwinPublishSys, WinPublishSys, Publisher.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let src_file = tmp.join("src.txt")?
+        let dst_file = tmp.join("dst.txt")?
+        let other_file = tmp.join("other.txt")?
+        std.sys.write_text(src_file, "fresh")?
+        std.sys.write_text(other_file, "second")?
+
+        Publisher.publish(src_file, dst_file)?
+        assert std.sys.Fs.read_text(dst_file)? == "fresh"
+        assert !std.sys.Fs.exists(src_file)?
+
+        // Publishing onto an existing file must fail with .Exists and preserve dst_file.
+        let file_collision = try {
+            Publisher.publish(other_file, dst_file)?
+            false
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert file_collision
+        assert std.sys.Fs.read_text(dst_file)? == "fresh"
+        assert std.sys.Fs.exists(other_file)?
+
+        // Directory exclusive publish & collision.
+        let src_dir = tmp.join("stage_dir")?
+        let dst_dir = tmp.join("final_dir")?
+        let dir2 = tmp.join("stage_dir2")?
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.write_text(join(src_dir, "00"), "part0")?
+        std.sys.Fs.make_dir_all(dir2)?
+        std.sys.write_text(join(dir2, "00"), "collision")?
+
+        Publisher.publish(src_dir, dst_dir)?
+        assert std.sys.Fs.read_text(join(dst_dir, "00"))? == "part0"
+
+        let dir_collision = try {
+            Publisher.publish(dir2, dst_dir)?
+            false
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert dir_collision
+        assert std.sys.Fs.read_text(join(dst_dir, "00"))? == "part0"
+    }
+}
+
+test "engine command construction covers all external tool operations" {
+    let tools = catalog(.English)
+    let checks: Vec<(u64, str, bool)> = [
+        (0u64, "-C", true),
+        (1u64, "-D", false),
+        (2u64, "--convert", false),
+        (5u64, "--pack", false),
+        (7u64, "-C", true),
+        (8u64, "-D", false),
+        (9u64, "--to-xci", false),
+        (13u64, "--split", false),
+        (14u64, "-V", false),
+        (17u64, "--nup", true),
+        (18u64, "--to-nx", true),
+        (19u64, "-D", false),
+        (20u64, "-D", false),
+    ]
+    for (idx, flag, has_level) in checks {
+        let j = Job {
+            id: 1u64,
+            tool: tools[idx].clone(),
+            inputs: ["/in/sample.nsp"],
+            level: 11u64,
+            threads: 4u64,
+        }
+        let cmd = command(j, "/out")
+        assert cmd.args.contains("--machine-readable")
+        assert cmd.args.contains(flag)
+        assert cmd.args.contains("-l") == has_level
+        assert cmd.args.contains("-t") == has_level
+    }
+}
+
+test "engine JSON line parser handles progress throttling, steps, completion, and errors" {
+    provide { std.sys.Clock.Test } {
+        let bus = Bus.open(.Chinese)
+        defer Bus.release(move bus)
+        let rep = Report {}
+
+        std.sys.Clock.TestControl.advance(std.time.millis(200))
+        read_line(mut rep, "{\"type\":\"progress\",\"step\":\"Compressing\",\"percent\":42.7,\"done\":1024}", bus, 7u64)
+        let first = bus.events.try_recv()
+        assert first is .Ok(.Progress { id: 7u64, percent: 42u64, bytes: 1024u64, stage: "压缩中" })
+
+        // Within 100ms throttle window -> dropped.
+        std.sys.Clock.TestControl.advance(std.time.millis(50))
+        read_line(mut rep, "{\"type\":\"progress\",\"step\":\"Compressing\",\"percent\":80.0,\"done\":2048}", bus, 7u64)
+        assert bus.events.try_recv() is .Err(_)
+
+        // Past 100ms throttle window & clamped at 100%.
+        std.sys.Clock.TestControl.advance(std.time.millis(150))
+        read_line(mut rep, "{\"type\":\"progress\",\"step\":\"Verifying\",\"percent\":150.0,\"done\":4096}", bus, 7u64)
+        let second = bus.events.try_recv()
+        assert second is .Ok(.Progress { id: 7u64, percent: 100u64, bytes: 4096u64, stage: "校验中" })
+
+        read_line(mut rep, "{\"type\":\"complete\",\"result\":\"ok\"}", bus, 7u64)
+        read_line(mut rep, "{\"type\":\"summary\",\"success\":true}", bus, 7u64)
+        assert rep.complete && rep.success && rep.error.is_empty()
+
+        read_line(mut rep, "{\"type\":\"error\",\"message\":\"bad header\"}", bus, 7u64)
+        assert rep.error == "bad header"
+    }
+}
+
+test "import scan ignores output dirs, staging dirs, symlinks, and orders Pack base first" {
+    provide { std.sys.MemFs } {
+        let bus = Bus.open(.English)
+        defer Bus.release(move bus)
+        std.sys.Fs.make_dir_all("/scan/Blood NX Batch")?
+        std.sys.Fs.make_dir_all("/scan/NX Batch")?
+        std.sys.Fs.make_dir_all("/scan/.blood-nx-batch-1-1-1")?
+        std.sys.Fs.make_dir_all("/scan/.nx-batch-1-1-1")?
+        std.sys.Fs.make_dir_all("/scan/sub")?
+        std.sys.write_text("/scan/Blood NX Batch/ignored1.xci", "x")?
+        std.sys.write_text("/scan/NX Batch/ignored2.xci", "x")?
+        std.sys.write_text("/scan/.blood-nx-batch-1-1-1/ignored3.xci", "x")?
+        std.sys.write_text("/scan/.nx-batch-1-1-1/ignored4.xci", "x")?
+        std.sys.write_text("/scan/sub/a_dlc.nsp", "d")?
+        std.sys.write_text("/scan/sub/z_base.xci", "b")?
+        std.sys.Fs.symlink("/scan", "/scan/sub/loop")?
+
+        let pack_xci = catalog(.English)[5u64].clone()
+        let ev = collect(Import { tool: pack_xci, paths: ["/scan"] }, bus)
+        match ev {
+            .Loaded { jobs, unreadable, .. } => {
+                assert unreadable == 0u64
+                assert jobs.len() == 1u64
+                assert jobs[0u64].inputs.len() == 2u64
+                assert suffix(jobs[0u64].inputs[0u64]) == "xci"
+                assert suffix(jobs[0u64].inputs[1u64]) == "nsp"
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "execute cleans staging directory on failure and blocks nested NUP output" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, Publisher.Fs } {
+            let bus = Bus.open(.English)
+            defer Bus.release(move bus)
+            std.sys.Fs.make_dir_all("/proj/exefs")?
+            std.sys.write_text("/proj/exefs/main", "binary")?
+
+            let nup_tool = catalog(.English)[17u64].clone()
+            let nested = Job { id: 1u64, tool: nup_tool, inputs: ["/proj"], out: "/proj/nested" }
+            let blocked = try {
+                let _ = execute(nested, bus)?
+                false
+            } catch {
+                Problem { en, .. } => en.contains("outside the source folder")
+                std.sys.IoError { .. } | Halt {} => false
+            }
+            assert blocked
+
+            // Execute a real SHA-256 job end-to-end in MemFs via Publisher.Fs.
+            std.sys.Fs.make_dir_all("/sha_work")?
+            std.sys.write_text("/sha_work/demo.nsp", "hello blood")?
+            let sha_tool = catalog(.English)[15u64].clone()
+            let sj = Job { id: 2u64, tool: sha_tool, inputs: ["/sha_work/demo.nsp"], out: "/sha_out" }
+            let produced = execute(sj, bus)?
+            assert produced == "/sha_out/demo.nsp.sha256"
+            assert std.sys.Fs.exists(produced)?
+            // Ensure no staging directories remain.
+            let entries = std.sys.Fs.list("/sha_out")?
+            assert entries.len() == 1u64
+
+            // Re-running onto the same output fails with .Exists and leaves no staging dirs.
+            let dup = try {
+                let _ = execute(sj, bus)?
+                false
+            } catch {
+                std.sys.IoError { kind: .Exists, .. } => true
+                std.sys.IoError { .. } | Problem { .. } | Halt {} => false
+            }
+            assert dup
+            assert std.sys.Fs.list("/sha_out")?.len() == 1u64
+        }
+    }
+}
+
+test "CLI validates flags, handles version/help, and rejects malformed options" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let bus = Bus.open(.English)
+        defer Bus.release(move bus)
+        let s = State { lang: .English, tools: catalog(.English) }
+
+        assert cli(mut s, bus, ["--help"]) == 0u8
+        assert cli(mut s, bus, ["-h"]) == 0u8
+        assert cli(mut s, bus, ["--version"]) == 0u8
+        assert cli(mut s, bus, ["-V"]) == 0u8
+        assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("$APP_BIN $APP_VERSION")
+
+        assert cli(mut s, bus, ["--bogus"]) == 2u8
+        assert cli(mut s, bus, ["--run", "nope", "/a"]) == 2u8
+        assert cli(mut s, bus, ["--run", "sha256", "--unknown", "1", "/a"]) == 2u8
+        assert cli(mut s, bus, ["--run", "sha256", "--jobs"]) == 2u8
+        assert cli(mut s, bus, ["--run", "sha256", "--jobs", "0", "/a"]) == 2u8
+        assert cli(mut s, bus, ["--run", "sha256", "--jobs", "11", "/a"]) == 2u8
+        assert cli(mut s, bus, ["--run", "sha256", "--level", "0", "/a"]) == 2u8
+        assert cli(mut s, bus, ["--run", "sha256", "--level", "20", "/a"]) == 2u8
+        assert cli(mut s, bus, ["--run", "ips", "/a"]) == 2u8
+    }
+}
